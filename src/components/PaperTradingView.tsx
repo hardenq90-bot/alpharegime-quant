@@ -262,12 +262,12 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
         </div>
 
         <div className="bg-[#0e1420] border border-slate-800 rounded-xl p-3.5">
-          <div className="text-[11px] text-slate-400">可用余额 / 逐仓占用保证金</div>
-          <div className="text-lg font-bold font-mono-num text-slate-100 mt-1">
+          <div className="text-[11px] text-slate-400">可用保证金 / 已用逐仓保证金</div>
+          <div className="text-lg font-bold font-mono-num text-emerald-300 mt-1">
             ${acct.available_balance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
           <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
-            已占用: <strong className="text-cyan-300">${acct.used_margin.toFixed(2)}</strong> ({positions.length}/{acct.max_concurrent_positions} 仓)
+            已用 <strong className="text-cyan-300">${acct.used_margin.toFixed(2)}</strong> · 本金 ${acct.wallet_balance.toFixed(2)} ({positions.length}/{acct.max_concurrent_positions})
           </div>
         </div>
 
@@ -357,26 +357,32 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                positions.map((pos) => (
+                positions.map((pos) => {
+                  const sharePct =
+                    acct.total_equity > 0
+                      ? (pos.isolated_margin / acct.total_equity) * 100
+                      : pos.margin_share_pct ?? 0;
+                  const remPct =
+                    pos.initial_qty > 0
+                      ? Math.round((pos.remaining_qty / pos.initial_qty) * 100)
+                      : Math.round(pos.remaining_ratio_pct ?? 100);
+                  return (
                   <tr key={pos.id} className="hover:bg-slate-800/35">
                     <td className="py-3 px-4 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
                         <span className="font-bold text-slate-100">{pos.symbol}</span>
                         <span
-                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
                             pos.side === 'LONG'
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'bg-rose-500/20 text-rose-300'
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                              : 'bg-rose-500/15 text-rose-300 border-rose-500/35'
                           }`}
                         >
-                          {pos.side === 'LONG' ? '多' : '空'} {pos.leverage}×
-                        </span>
-                        <span className="text-[10px] px-1 py-0.5 rounded bg-slate-800 text-slate-400">
-                          逐仓
+                          {pos.side === 'LONG' ? '多' : '空'} · ${pos.isolated_margin.toLocaleString('en-US', { maximumFractionDigits: 0 })} ({sharePct.toFixed(1)}%) · 剩{remPct}%
                         </span>
                       </div>
                       <div className="text-[10px] text-slate-500 mt-0.5">
-                        名义 ${pos.notional.toFixed(1)} · 仓位系数 {(pos.size_multiplier * 100).toFixed(0)}%
+                        {pos.leverage}× 逐仓 · 名义 ${pos.notional.toFixed(1)}
                       </div>
                     </td>
                     <td className="py-3 px-3 font-sans whitespace-nowrap">
@@ -455,7 +461,8 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                       </button>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -663,15 +670,15 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
               />
             </div>
             <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
-              <div className="text-[10px] text-slate-400">最大同时持仓</div>
+              <div className="text-[10px] text-slate-400">最大同时持仓 (≤5)</div>
               <input
                 type="number"
                 min={1}
-                max={10}
+                max={5}
                 value={acct.max_concurrent_positions}
                 onChange={(e) =>
                   onUpdateConfig({
-                    max_concurrent_positions: Math.max(1, Math.min(10, Number(e.target.value) || 4)),
+                    max_concurrent_positions: Math.max(1, Math.min(5, Number(e.target.value) || 5)),
                   })
                 }
                 className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"

@@ -72,6 +72,8 @@ export interface PaperPosition {
   regime_switch_protected_count: number;
   unrealized_pnl: number;
   unrealized_roe_pct: number;
+  remaining_ratio_pct: number;
+  margin_share_pct: number;
   size_multiplier: number;
   entry_reason: string;
   opened_at: number;

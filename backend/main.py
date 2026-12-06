@@ -100,12 +100,12 @@ class ToggleRequest(BaseModel):
 class AccountConfigUpdate(BaseModel):
     initial_balance: Optional[float] = Field(default=None, ge=100.0, le=100_000_000.0)
     leverage: Optional[int] = Field(default=None, ge=1, le=50)
-    risk_per_trade_pct: Optional[float] = Field(default=None, ge=0.2, le=20.0)
-    max_position_margin_pct: Optional[float] = Field(default=None, ge=5.0, le=90.0)
+    risk_per_trade_pct: Optional[float] = Field(default=None, ge=0.2, le=10.0)
+    max_position_margin_pct: Optional[float] = Field(default=None, ge=5.0, le=20.0)
     taker_fee_rate: Optional[float] = Field(default=None, ge=0.0, le=0.01)
     slippage_rate: Optional[float] = Field(default=None, ge=0.0, le=0.01)
     max_daily_loss_pct: Optional[float] = Field(default=None, ge=0.5, le=50.0)
-    max_concurrent_positions: Optional[int] = Field(default=None, ge=1, le=10)
+    max_concurrent_positions: Optional[int] = Field(default=None, ge=1, le=5)
     scan_interval_sec: Optional[int] = Field(default=None, ge=5, le=60)
     webhook_enabled: Optional[bool] = None
     webhook_url: Optional[str] = None

@@ -217,6 +217,100 @@ class TestPaperTradingEngine(unittest.TestCase):
         self.assertGreaterEqual(len(summary["equity_snapshots"]), 2)
         self.assertGreaterEqual(len(summary["alerts"]), 2)
 
+    def test_shared_pool_5_positions_caps_invariant_and_hard_rejections(self) -> None:
+        # Defaults: 10,000 USDT, max_concurrent_positions=5, max_position_margin_pct=20%
+        acct = self.db.get_account()
+        self.assertEqual(acct["max_concurrent_positions"], 5)
+        self.assertAlmostEqual(acct["max_position_margin_pct"], 20.0)
+
+        # Open 4 normal positions (<=20% cap each) + 1 extreme sentiment position (<=10% cap)
+        orders = [
+            ("BTCUSDT", "LONG", 46000.0, 45540.0, "BREAKOUT_MOMENTUM", "TRENDING", 1.0),
+            ("ETHUSDT", "SHORT", 1420.0, 1435.0, "BOLLINGER_RSI_MEAN_REVERSION", "RANGING", 1.0),
+            ("SOLUSDT", "LONG", 60.0, 59.4, "BREAKOUT_MOMENTUM", "TRENDING", 1.0),
+            ("BNBUSDT", "SHORT", 450.0, 455.0, "BOLLINGER_RSI_MEAN_REVERSION", "RANGING", 1.0),
+            ("DOGEUSDT", "SHORT", 0.048, 0.0485, "EXTREME_FUNDING_REVERSAL", "EXTREME_SENTIMENT", 0.5),
+        ]
+
+        total_entry_fees = 0.0
+        for sym, side, px, sl, strat, reg, smult in orders:
+            pos, err = self.engine.open_position(
+                symbol=sym,
+                side=side,
+                raw_price=px,
+                stop_loss=sl,
+                take_profit=None,
+                origin_strategy=strat,
+                entry_regime=reg,
+                size_multiplier=smult,
+            )
+            self.assertIsNone(err, f"Expected {sym} to open, got {err}")
+            assert pos is not None
+            total_entry_fees += float(pos["entry_fee_remaining"])
+
+            # Enforce per-position cap: <= 20% normal, <= 10% extreme sentiment
+            if reg == "EXTREME_SENTIMENT":
+                self.assertLessEqual(float(pos["isolated_margin"]), 1000.0 + 1e-6)
+            else:
+                self.assertLessEqual(float(pos["isolated_margin"]), 2000.0 + 1e-6)
+
+        summary = self.engine.compute_account_summary()
+        self.assertEqual(len(summary["positions"]), 5)
+        sum_used_margin = sum(float(p["isolated_margin"]) for p in summary["positions"])
+        avail = float(summary["account"]["available_balance"])
+        wallet = float(summary["account"]["wallet_balance"])
+
+        # STRICT INVARIANT 1: sum(isolated_margin) + available_balance == wallet_balance
+        self.assertAlmostEqual(sum_used_margin + avail, wallet, places=6)
+        # STRICT INVARIANT 2: sum(isolated_margin) + available_balance + paid_entry_fees == initial_balance (10,000)
+        self.assertAlmostEqual(sum_used_margin + avail + total_entry_fees, 10000.0, places=6)
+        self.assertGreaterEqual(avail, 0.0)
+
+        # Verify each enriched position has remaining_ratio_pct == 100% and accurate margin_share_pct
+        for p in summary["positions"]:
+            self.assertAlmostEqual(p["remaining_ratio_pct"], 100.0, places=4)
+            self.assertGreater(p["margin_share_pct"], 0.0)
+
+        # Hard Rejection 1: 6th concurrent position must be REJECTED and logged
+        pos6, err6 = self.engine.open_position(
+            symbol="XRPUSDT",
+            side="LONG",
+            raw_price=0.77,
+            stop_loss=0.75,
+            take_profit=None,
+            origin_strategy="BREAKOUT_MOMENTUM",
+            entry_regime="TRENDING",
+        )
+        self.assertIsNone(pos6)
+        self.assertIn("5/5", err6 or "")
+        blocked_alerts = [a for a in self.db.list_alerts(20) if a["event_type"] == "RISK_ENTRY_BLOCKED"]
+        self.assertGreaterEqual(len(blocked_alerts), 1)
+
+        # Hard Rejection 2: Test insufficient available margin (overdraft strictly prevented!)
+        self.db.reset_account(10000.0)
+        # Configure 5 max positions, 20% cap -> 4 positions at 20% = $8,000, leaving ~$1,980 available.
+        # Opening a 5th position requiring $2,000 + fee ($2,005) > ~$1,980 MUST be hard-rejected!
+        self.db.update_account(max_concurrent_positions=5, max_position_margin_pct=20.0, risk_per_trade_pct=5.0)
+        for sym, px, sl in [("BTCUSDT", 46000.0, 45540.0), ("ETHUSDT", 1420.0, 1405.0), ("SOLUSDT", 60.0, 59.4), ("BNBUSDT", 450.0, 445.5)]:
+            p, e = self.engine.open_position(sym, "LONG", px, sl, None, "BREAKOUT_MOMENTUM", "TRENDING", 1.0)
+            self.assertIsNone(e)
+            assert p is not None
+
+        # 5th position needs ~20% (~$1996) + fee (~$5) > remaining available (~$1980) -> MUST REJECT!
+        p_over, err_over = self.engine.open_position(
+            "AVAXUSDT", "LONG", 5.6, 5.54, None, "BREAKOUT_MOMENTUM", "TRENDING", 1.0
+        )
+        self.assertIsNone(p_over)
+        self.assertIn("可用保证金不足", err_over or "")
+        s_after = self.engine.compute_account_summary()
+        self.assertEqual(len(s_after["positions"]), 4)
+        self.assertGreaterEqual(s_after["account"]["available_balance"], 0.0)
+        self.assertAlmostEqual(
+            s_after["account"]["used_margin"] + s_after["account"]["available_balance"],
+            s_after["account"]["wallet_balance"],
+            places=6,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

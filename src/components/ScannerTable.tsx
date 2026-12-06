@@ -3,12 +3,15 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Bot,
   Lock,
   Search,
   ShieldCheck,
+  Wallet,
 } from 'lucide-react';
 import type { LiveFeedStatus } from '../engine/binanceFeed.ts';
 import type { EngineConfig, MarketRegime, SymbolLiveState } from '../engine/types.ts';
+import type { PaperPosition, PaperStateResponse } from '../services/paperApi.ts';
 import { formatPrice, RegimeBadge, StrategyPill } from './RegimeBadge.tsx';
 
 interface ScannerTableProps {
@@ -18,6 +21,8 @@ interface ScannerTableProps {
   config: EngineConfig;
   feedStatus: LiveFeedStatus;
   onRefreshLive: () => void;
+  paperState: PaperStateResponse | null;
+  onOpenPaperTab: () => void;
 }
 
 export const ScannerTable: React.FC<ScannerTableProps> = ({
@@ -27,9 +32,77 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
   config,
   feedStatus,
   onRefreshLive,
+  paperState,
+  onOpenPaperTab,
 }) => {
   const [query, setQuery] = useState('');
   const [regimeFilter, setRegimeFilter] = useState<MarketRegime | 'ALL'>('ALL');
+
+  // Map real shared-pool simulated positions by symbol
+  const paperPosMap = useMemo(() => {
+    const map = new Map<string, PaperPosition>();
+    if (paperState?.positions) {
+      for (const p of paperState.positions) {
+        map.set(p.symbol, p);
+      }
+    }
+    return map;
+  }, [paperState]);
+
+  // Unified Shared Account Capital Pool metrics (strictly obeys Used + Available === Wallet Balance)
+  const poolSummary = useMemo(() => {
+    if (paperState?.account) {
+      const a = paperState.account;
+      return {
+        source: 'LIVE_PAPER_POOL' as const,
+        totalEquity: a.total_equity,
+        walletBalance: a.wallet_balance,
+        initialBalance: a.initial_balance,
+        usedMargin: a.used_margin,
+        availableMargin: a.available_balance,
+        unrealizedPnl: a.unrealized_pnl,
+        openCount: paperState.positions.length,
+        maxPositions: a.max_concurrent_positions,
+        leverage: a.leverage,
+        dailyLossLocked: a.daily_loss_locked,
+      };
+    }
+
+    // Fallback when backend offline: compute strictly from shared 10,000 USDT pool across symbols
+    const initial = 10000;
+    const lev = Math.max(1, config.leverage || 5);
+    let used = 0;
+    let unreal = 0;
+    let openCnt = 0;
+    for (const s of symbols) {
+      if (s.position) {
+        openCnt++;
+        const remRatio =
+          s.position.initialQty > 0 ? s.position.remainingQty / s.position.initialQty : 1;
+        used += (s.position.initialNotional / lev) * remRatio;
+        const px = s.candles15m[s.candles15m.length - 1]?.close ?? s.position.entryPrice;
+        unreal +=
+          s.position.side === 'LONG'
+            ? (px - s.position.entryPrice) * s.position.remainingQty
+            : (s.position.entryPrice - px) * s.position.remainingQty;
+      }
+    }
+    const clampedUsed = Math.min(initial, used);
+    const avail = Math.max(0, initial - clampedUsed);
+    return {
+      source: 'LOCAL_POOL' as const,
+      totalEquity: initial + unreal,
+      walletBalance: initial,
+      initialBalance: initial,
+      usedMargin: clampedUsed,
+      availableMargin: avail,
+      unrealizedPnl: unreal,
+      openCount: openCnt,
+      maxPositions: 5,
+      leverage: lev,
+      dailyLossLocked: false,
+    };
+  }, [paperState, symbols, config.leverage]);
 
   const counts = useMemo(() => {
     const c: Record<MarketRegime, number> = {
@@ -38,12 +111,10 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
       TRENDING: 0,
       RANGING: 0,
     };
-    let openPositions = 0;
     for (const s of symbols) {
       c[s.activeRegime.regime]++;
-      if (s.position) openPositions++;
     }
-    return { ...c, openPositions };
+    return c;
   }, [symbols]);
 
   const filtered = useMemo(() => {
@@ -77,7 +148,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
     },
     {
       key: 'EXTREME_SENTIMENT',
-      title: '极端情绪 · 反转50%仓',
+      title: '极端情绪 · 反转≤10%保证金',
       subtitle: `|费率|>${(config.fundingRateThreshold * 100).toFixed(2)}% + RSI极值/背离`,
       count: counts.EXTREME_SENTIMENT,
       border: 'border-purple-500/35 hover:border-purple-500/60',
@@ -104,8 +175,92 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
     },
   ];
 
+  const usedPctOfWallet =
+    poolSummary.walletBalance > 0
+      ? (poolSummary.usedMargin / poolSummary.walletBalance) * 100
+      : 0;
+
   return (
     <div className="space-y-4">
+      {/* Shared Account Capital Strip (总权益 | 已用保证金 | 可用保证金 | 当前持仓数) */}
+      <div
+        data-testid="scanner-capital-bar"
+        className="bg-[#0e1420] border border-cyan-500/30 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+      >
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-mono-num">
+          <div className="flex items-center gap-2 font-sans">
+            <Wallet className="w-4 h-4 text-cyan-400 shrink-0" />
+            <span className="font-bold text-slate-200 whitespace-nowrap">共享逐仓资金池</span>
+          </div>
+
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
+            <span className="text-slate-400 font-sans">总权益</span>
+            <span className="text-sm font-bold text-slate-100">
+              ${poolSummary.totalEquity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </span>
+            <span
+              className={`text-[11px] ${
+                poolSummary.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              (浮盈 {poolSummary.unrealizedPnl >= 0 ? '+' : '-'}$
+              {Math.abs(poolSummary.unrealizedPnl).toFixed(2)})
+            </span>
+          </div>
+
+          <span className="text-slate-700 hidden sm:inline">|</span>
+
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
+            <span className="text-slate-400 font-sans">已用保证金</span>
+            <span className="text-sm font-bold text-cyan-300">
+              ${poolSummary.usedMargin.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </span>
+            <span className="text-[11px] text-slate-400">({usedPctOfWallet.toFixed(1)}%)</span>
+          </div>
+
+          <span className="text-slate-700 hidden sm:inline">|</span>
+
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
+            <span className="text-slate-400 font-sans">可用保证金</span>
+            <span className="text-sm font-bold text-emerald-300">
+              ${poolSummary.availableMargin.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </span>
+          </div>
+
+          <span className="text-slate-700 hidden sm:inline">|</span>
+
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
+            <span className="text-slate-400 font-sans">当前持仓数</span>
+            <span
+              className={`px-2 py-0.5 rounded font-bold border ${
+                poolSummary.openCount >= poolSummary.maxPositions
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                  : 'bg-slate-800 text-slate-100 border-slate-700'
+              }`}
+            >
+              {poolSummary.openCount} / {poolSummary.maxPositions}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 text-[11px]">
+          <span
+            className="hidden 2xl:inline font-mono-num text-slate-400"
+            title="已用保证金 + 可用保证金 = 账户净本金（已扣除实际成交手续费）"
+          >
+            本金 ${poolSummary.walletBalance.toFixed(2)} · 单笔≤20%
+          </span>
+          <button
+            type="button"
+            onClick={onOpenPaperTab}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25 cursor-pointer whitespace-nowrap font-medium"
+          >
+            <Bot className="w-3.5 h-3.5" />
+            <span>管理模拟盘</span>
+          </button>
+        </div>
+      </div>
+
       {/* Live Data Feed Status Strip */}
       <div
         className={`px-3.5 py-2 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
@@ -141,7 +296,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
             </span>
           ) : (
             <span>
-              <strong>多态压力测试模拟盘</strong>：覆盖红/紫/绿蓝/黄 4 种市场状态以方便压测状态机与冲击注入，可随时在右上角切回「Binance 实盘」。
+              <strong>多态压力测试模拟盘</strong>：覆盖红/紫/绿蓝/黄 4 种市场状态以方便压测状态机与冲击注入，可随时在右上角切回「实盘」。
             </span>
           )}
         </div>
@@ -162,6 +317,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
           const active = regimeFilter === card.key;
           return (
             <button
+              type="button"
               key={card.key}
               onClick={() => setRegimeFilter(active ? 'ALL' : card.key)}
               className={`text-left p-3.5 rounded-xl bg-[#0e1420] border transition-all cursor-pointer ${
@@ -196,9 +352,9 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
             <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
               大周期 {config.macroTimeframe} → 执行 15m
             </span>
-            {counts.openPositions > 0 && (
+            {poolSummary.openCount > 0 && (
               <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                持仓中: {counts.openPositions}
+                共享资金池持仓: {poolSummary.openCount}/{poolSummary.maxPositions}
               </span>
             )}
           </div>
@@ -206,6 +362,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
           <div className="flex items-center gap-2">
             {regimeFilter !== 'ALL' && (
               <button
+                type="button"
                 onClick={() => setRegimeFilter('ALL')}
                 className="text-xs px-2.5 py-1 rounded-md bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer"
               >
@@ -237,7 +394,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                 <th className="py-2.5 px-3 text-right">ATR 波动 / 振幅</th>
                 <th className="py-2.5 px-3 text-right">RSI(14) / %B</th>
                 <th className="py-2.5 px-3 text-right">资金费率 & OI变化</th>
-                <th className="py-2.5 px-4 text-right">持仓与风控保护</th>
+                <th className="py-2.5 px-4 text-right">逐仓占用保证金与持仓状态</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60 text-xs">
@@ -246,13 +403,67 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                 const ind = snap.indicators;
                 const lastBar = item.candles15m[item.candles15m.length - 1];
                 const isSelected = item.profile.symbol === selectedSymbol;
-                const pos = item.position;
 
-                const unrealPnl = pos
-                  ? pos.side === 'LONG'
-                    ? (lastBar.close - pos.entryPrice) * pos.remainingQty
-                    : (pos.entryPrice - lastBar.close) * pos.remainingQty
-                  : 0;
+                // Prioritize real backend shared-pool position whenever connected
+                const backendPos = paperPosMap.get(item.profile.symbol) ?? null;
+                const useBackendPool = Boolean(paperState?.account);
+
+                // Normalize display fields for unambiguous label: "空 · $1,500 (15.0%) · 剩100%"
+                let displayPos: {
+                  side: 'LONG' | 'SHORT';
+                  marginUsd: number;
+                  marginPct: number;
+                  remainingPct: number;
+                  unrealPnl: number;
+                  partialTpDone: boolean;
+                  tightenedByHighVol: boolean;
+                  protectedCount: number;
+                } | null = null;
+
+                if (useBackendPool) {
+                  if (backendPos) {
+                    const sharePct =
+                      poolSummary.totalEquity > 0
+                        ? (backendPos.isolated_margin / poolSummary.totalEquity) * 100
+                        : backendPos.margin_share_pct ?? 0;
+                    const remPct =
+                      backendPos.initial_qty > 0
+                        ? Math.round((backendPos.remaining_qty / backendPos.initial_qty) * 100)
+                        : Math.round(backendPos.remaining_ratio_pct ?? 100);
+                    displayPos = {
+                      side: backendPos.side,
+                      marginUsd: backendPos.isolated_margin,
+                      marginPct: sharePct,
+                      remainingPct: remPct,
+                      unrealPnl: backendPos.unrealized_pnl,
+                      partialTpDone: backendPos.partial_tp_done,
+                      tightenedByHighVol: backendPos.tightened_by_high_vol,
+                      protectedCount: backendPos.regime_switch_protected_count,
+                    };
+                  }
+                } else if (item.position) {
+                  const p = item.position;
+                  const remRatio = p.initialQty > 0 ? p.remainingQty / p.initialQty : 1;
+                  const marginUsd = (p.initialNotional / Math.max(1, poolSummary.leverage)) * remRatio;
+                  const marginPct =
+                    poolSummary.totalEquity > 0
+                      ? (marginUsd / poolSummary.totalEquity) * 100
+                      : 0;
+                  const unrealPnl =
+                    p.side === 'LONG'
+                      ? (lastBar.close - p.entryPrice) * p.remainingQty
+                      : (p.entryPrice - lastBar.close) * p.remainingQty;
+                  displayPos = {
+                    side: p.side,
+                    marginUsd,
+                    marginPct,
+                    remainingPct: Math.round(remRatio * 100),
+                    unrealPnl,
+                    partialTpDone: p.partialTpDone,
+                    tightenedByHighVol: p.tightenedByHighVol,
+                    protectedCount: p.regimeSwitchProtectedCount,
+                  };
+                }
 
                 const isFundingHigh = Math.abs(ind.fundingRate) > config.fundingRateThreshold;
                 const isBarSpike = ind.barRangeAtrMult > config.highVolBarAtrMult;
@@ -353,7 +564,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                     </td>
 
                     {/* ADX & EMA20/60 */}
-                    <td className="py-3 px-3 text-right font-mono-num">
+                    <td className="py-3 px-3 text-right font-mono-num whitespace-nowrap">
                       <div
                         className={`font-semibold ${
                           ind.adx14 > config.adxTrendThreshold
@@ -381,7 +592,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                     </td>
 
                     {/* ATR Ratio & Single Bar Range Multiple */}
-                    <td className="py-3 px-3 text-right font-mono-num">
+                    <td className="py-3 px-3 text-right font-mono-num whitespace-nowrap">
                       <div
                         className={`font-semibold ${
                           isAtrRatioHigh ? 'text-rose-400' : 'text-slate-200'
@@ -424,7 +635,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                     </td>
 
                     {/* Funding Rate & OI Change */}
-                    <td className="py-3 px-3 text-right font-mono-num">
+                    <td className="py-3 px-3 text-right font-mono-num whitespace-nowrap">
                       <div
                         className={`font-semibold ${
                           isFundingHigh
@@ -447,45 +658,49 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                       </div>
                     </td>
 
-                    {/* Position & Protection */}
+                    {/* Unambiguous Shared-Pool Position & Margin Display */}
                     <td className="py-3 px-4 text-right whitespace-nowrap">
-                      {pos ? (
-                        <div className="inline-flex flex-col items-end gap-0.5">
+                      {displayPos ? (
+                        <div className="inline-flex flex-col items-end gap-1">
                           <div className="flex items-center gap-1.5 whitespace-nowrap">
                             <span
-                              className={`text-[10px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap ${
-                                pos.side === 'LONG'
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-rose-500/20 text-rose-300'
+                              className={`text-[11px] font-mono-num font-bold px-2 py-0.5 rounded border whitespace-nowrap ${
+                                displayPos.side === 'LONG'
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                  : 'bg-rose-500/15 text-rose-300 border-rose-500/35'
                               }`}
                             >
-                              {pos.side === 'LONG' ? '多' : '空'} {(pos.sizeMultiplier * 100).toFixed(0)}%
-                            </span>
-                            <span
-                              className={`font-mono-num font-semibold whitespace-nowrap ${
-                                unrealPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                              }`}
-                            >
-                              {unrealPnl >= 0 ? '+' : ''}
-                              {unrealPnl.toFixed(0)} U
+                              {displayPos.side === 'LONG' ? '多' : '空'} · $
+                              {displayPos.marginUsd.toLocaleString('en-US', {
+                                maximumFractionDigits: 0,
+                              })}{' '}
+                              ({displayPos.marginPct.toFixed(1)}%) · 剩{displayPos.remainingPct}%
                             </span>
                           </div>
-                          <div className="flex items-center gap-1 text-[10px] whitespace-nowrap">
-                            {pos.tightenedByHighVol && (
-                              <span className="inline-flex items-center gap-0.5 px-1 rounded bg-rose-500/20 text-rose-300 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5 text-[10px] font-mono-num whitespace-nowrap">
+                            <span
+                              className={`font-semibold ${
+                                displayPos.unrealPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              浮盈 {displayPos.unrealPnl >= 0 ? '+' : '-'}$
+                              {Math.abs(displayPos.unrealPnl).toFixed(1)}
+                            </span>
+                            {displayPos.tightenedByHighVol && (
+                              <span className="inline-flex items-center gap-0.5 px-1 rounded bg-rose-500/20 text-rose-300">
                                 <AlertTriangle className="w-2.5 h-2.5" />
                                 1.0×ATR收紧
                               </span>
                             )}
-                            {pos.partialTpDone && (
-                              <span className="px-1 rounded bg-cyan-500/20 text-cyan-300 whitespace-nowrap">
-                                已平40%·保本
+                            {displayPos.partialTpDone && (
+                              <span className="px-1 rounded bg-cyan-500/20 text-cyan-300">
+                                1.5R已保本
                               </span>
                             )}
-                            {pos.regimeSwitchProtectedCount > 0 && (
-                              <span className="inline-flex items-center gap-0.5 px-1 rounded bg-emerald-500/15 text-emerald-300 whitespace-nowrap">
+                            {displayPos.protectedCount > 0 && (
+                              <span className="inline-flex items-center gap-0.5 px-1 rounded bg-emerald-500/15 text-emerald-300">
                                 <ShieldCheck className="w-2.5 h-2.5" />
-                                旧仓保护×{pos.regimeSwitchProtectedCount}
+                                旧仓保护×{displayPos.protectedCount}
                               </span>
                             )}
                           </div>
@@ -495,8 +710,14 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                           <Lock className="w-3 h-3" />
                           已锁定禁开单
                         </span>
+                      ) : poolSummary.openCount >= poolSummary.maxPositions ? (
+                        <span className="text-[11px] text-amber-400/80 whitespace-nowrap">
+                          已达持仓上限 ({poolSummary.openCount}/{poolSummary.maxPositions})
+                        </span>
                       ) : (
-                        <span className="text-[11px] text-slate-500 whitespace-nowrap">空仓等待 15m 信号</span>
+                        <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                          空仓等待 15m 信号
+                        </span>
                       )}
                     </td>
                   </tr>

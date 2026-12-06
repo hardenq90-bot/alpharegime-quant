@@ -118,12 +118,18 @@ class PaperTradingEngine:
             margin = float(p["isolated_margin"])
             roe_pct = (upnl / margin) * 100.0 if margin > 0 else 0.0
             notional = float(p["remaining_qty"]) * float(p["mark_price"])
+            init_qty = float(p["initial_qty"])
+            rem_qty = float(p["remaining_qty"])
+            remaining_ratio_pct = (rem_qty / init_qty) * 100.0 if init_qty > 0 else 100.0
+            margin_share_pct = (margin / total_equity) * 100.0 if total_equity > 0 else 0.0
             enriched_positions.append(
                 {
                     **p,
                     "notional": notional,
                     "unrealized_pnl": upnl,
                     "unrealized_roe_pct": roe_pct,
+                    "remaining_ratio_pct": remaining_ratio_pct,
+                    "margin_share_pct": margin_share_pct,
                 }
             )
 
@@ -187,13 +193,32 @@ class PaperTradingEngine:
         if any(p["symbol"] == symbol for p in positions):
             return None, "该币种已有持仓"
 
-        # Pre-check 2: Max concurrent positions
-        if len(positions) >= int(acct["max_concurrent_positions"]):
-            return None, "已达最大同时持仓数上限"
+        # Pre-check 2: Max concurrent positions (hard block + log)
+        max_pos = int(acct["max_concurrent_positions"])
+        if len(positions) >= max_pos:
+            msg = f"当前同时持仓数已达上限 ({len(positions)}/{max_pos})，已拦截 {symbol} 新开仓请求"
+            self.notifier.emit(
+                event_type="RISK_ENTRY_BLOCKED",
+                severity="WARNING",
+                symbol=symbol,
+                title=f"开仓风控拦截：{symbol} (持仓数上限)",
+                message=msg,
+                schedule_webhook=False,
+            )
+            return None, msg
 
         # Pre-check 3: High volatility block
         if entry_regime == "HIGH_VOLATILITY":
-            return None, "高危波动全局锁仓禁止开新单"
+            msg = f"{symbol} 处于高危波动状态，全局锁仓禁止开新单"
+            self.notifier.emit(
+                event_type="RISK_ENTRY_BLOCKED",
+                severity="WARNING",
+                symbol=symbol,
+                title=f"开仓风控拦截：{symbol} (高危熔断)",
+                message=msg,
+                schedule_webhook=False,
+            )
+            return None, msg
 
         # Pre-check 4: Daily max loss guard
         summary = self.compute_account_summary()
@@ -216,10 +241,12 @@ class PaperTradingEngine:
         fee_rate = float(acct["taker_fee_rate"])
         slip_rate = float(acct["slippage_rate"])
         mmr = float(acct["maintenance_margin_rate"])
-        available = summary["account"]["available_balance"]
+        wallet_balance = float(acct["wallet_balance"])
+        used_margin = sum(float(p["isolated_margin"]) for p in positions)
+        available = max(0.0, wallet_balance - used_margin)
 
-        if available < 25.0 or raw_price <= 0:
-            return None, "可用保证金不足"
+        if raw_price <= 0:
+            return None, "无效价格"
 
         fill_price, slip_per_unit = apply_slippage(raw_price, side, True, slip_rate)
         # Validate stop direction after slippage
@@ -231,25 +258,52 @@ class PaperTradingEngine:
         initial_risk_r = abs(fill_price - stop_loss)
         stop_dist_pct = initial_risk_r / fill_price
 
-        # Risk-based position sizing: Risk USD = total_equity * risk_per_trade_pct%
+        # Risk-based sizing: Risk USD = total_equity * risk_per_trade_pct% (1%~2% default 1.5%)
         risk_usd = total_equity * (float(acct["risk_per_trade_pct"]) / 100.0) * size_multiplier
         target_notional = risk_usd / max(stop_dist_pct, 0.004)
+        risk_based_margin = target_notional / leverage
 
-        # Cap margin per position by max_position_margin_pct * size_multiplier and available balance
-        max_margin_by_pct = total_equity * (float(acct["max_position_margin_pct"]) / 100.0) * size_multiplier
-        max_margin_by_avail = available * 0.92 / (1.0 + leverage * fee_rate)
-        isolated_margin = min(target_notional / leverage, max_margin_by_pct, max_margin_by_avail)
+        # Hard per-trade isolated margin cap: <= 20% of total equity (<= 10% for EXTREME_SENTIMENT)
+        configured_cap_pct = min(20.0, float(acct["max_position_margin_pct"]))
+        effective_cap_pct = (
+            min(10.0, configured_cap_pct * 0.5)
+            if entry_regime == "EXTREME_SENTIMENT"
+            else configured_cap_pct * min(1.0, size_multiplier)
+        )
+        max_margin_by_cap = total_equity * (effective_cap_pct / 100.0)
+        isolated_margin = min(risk_based_margin, max_margin_by_cap)
 
         if isolated_margin < 15.0:
-            return None, "单笔可分配保证金过低"
+            return None, "单笔计算保证金过低 (< $15)"
 
         notional = isolated_margin * leverage
-        qty = notional / fill_price
         entry_fee = notional * fee_rate
+        required_cash = isolated_margin + entry_fee
+
+        # Hard overdraft guard: strictly reject if shared available margin cannot cover margin + entry fee!
+        if available < required_cash:
+            msg = (
+                f"可用保证金不足：开仓 {symbol} 需占用保证金 ${isolated_margin:.2f} + 手续费 ${entry_fee:.2f} "
+                f"(共 ${required_cash:.2f})，当前可用仅 ${available:.2f}，严禁透支开仓"
+            )
+            self.notifier.emit(
+                event_type="RISK_ENTRY_BLOCKED",
+                severity="WARNING",
+                symbol=symbol,
+                title=f"开仓风控拦截：{symbol} (可用保证金不足)",
+                message=msg,
+                schedule_webhook=False,
+            )
+            return None, msg
+
+        qty = notional / fill_price
         entry_slippage = qty * slip_per_unit
         liq_price = calc_isolated_liquidation_price(side, fill_price, leverage, mmr)
 
-        new_wallet = float(acct["wallet_balance"]) - entry_fee
+        new_wallet = wallet_balance - entry_fee
+        # Final sanity invariant: new_wallet - (used_margin + isolated_margin) >= 0
+        if new_wallet - (used_margin + isolated_margin) < -1e-6:
+            return None, "保证金安全校验未通过，拒绝透支"
         self.db.update_account(wallet_balance=new_wallet)
 
         pos_id = f"POS-{symbol}-{uuid.uuid4().hex[:8].upper()}"

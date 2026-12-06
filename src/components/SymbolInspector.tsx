@@ -17,6 +17,7 @@ import type {
   RegimeSnapshot,
   SymbolLiveState,
 } from '../engine/types.ts';
+import type { PaperPosition } from '../services/paperApi.ts';
 import {
   formatPrice,
   formatUsd,
@@ -28,6 +29,8 @@ import {
 interface SymbolInspectorProps {
   symbolState: SymbolLiveState;
   config: EngineConfig;
+  sharedPaperPosition?: PaperPosition | null;
+  sharedAccountEquity?: number;
   onInjectShock: (
     symbol: string,
     kind: MarketRegime | 'BULL_BREAKOUT' | 'BEAR_BREAKDOWN'
@@ -37,6 +40,8 @@ interface SymbolInspectorProps {
 export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
   symbolState,
   config,
+  sharedPaperPosition,
+  sharedAccountEquity = 10000,
   onInjectShock,
 }) => {
   const [chartMode, setChartMode] = useState<'MACRO' | 'EXEC_15M'>('MACRO');
@@ -74,7 +79,45 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
   const visMicroCandles = symbolState.candles15m.slice(microOffset);
 
   const latestSnap = symbolState.activeRegime;
-  const pos = symbolState.position;
+  const pos = useMemo(() => {
+    if (sharedPaperPosition !== undefined) {
+      if (!sharedPaperPosition) return null;
+      return {
+        side: sharedPaperPosition.side,
+        entryPrice: sharedPaperPosition.entry_price,
+        currentStopLoss: sharedPaperPosition.current_stop_loss,
+        takeProfit: sharedPaperPosition.take_profit,
+        partialTpDone: sharedPaperPosition.partial_tp_done,
+        tightenedByHighVol: sharedPaperPosition.tightened_by_high_vol,
+        trailingAtrMult: sharedPaperPosition.trailing_atr_mult,
+        marginUsd: sharedPaperPosition.isolated_margin,
+        marginPct:
+          sharedAccountEquity > 0
+            ? (sharedPaperPosition.isolated_margin / sharedAccountEquity) * 100
+            : sharedPaperPosition.margin_share_pct ?? 0,
+        remainingPct:
+          sharedPaperPosition.initial_qty > 0
+            ? Math.round((sharedPaperPosition.remaining_qty / sharedPaperPosition.initial_qty) * 100)
+            : 100,
+      };
+    }
+    if (!symbolState.position) return null;
+    const p = symbolState.position;
+    const remRatio = p.initialQty > 0 ? p.remainingQty / p.initialQty : 1;
+    const marginUsd = (p.initialNotional / Math.max(1, config.leverage || 5)) * remRatio;
+    return {
+      side: p.side,
+      entryPrice: p.entryPrice,
+      currentStopLoss: p.currentStopLoss,
+      takeProfit: p.takeProfit,
+      partialTpDone: p.partialTpDone,
+      tightenedByHighVol: p.tightenedByHighVol,
+      trailingAtrMult: p.trailingAtrMult,
+      marginUsd,
+      marginPct: sharedAccountEquity > 0 ? (marginUsd / sharedAccountEquity) * 100 : 0,
+      remainingPct: Math.round(remRatio * 100),
+    };
+  }, [sharedPaperPosition, sharedAccountEquity, symbolState.position, config.leverage]);
   const latestPrice = symbolState.candles15m[symbolState.candles15m.length - 1]?.close ?? 0;
 
   const width = 820;
@@ -657,14 +700,15 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
             {pos ? (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono-num">
                 <div className="bg-slate-900/80 rounded p-2 border border-slate-800">
-                  <div className="text-[10px] text-slate-400">方向 / 仓位系数</div>
+                  <div className="text-[10px] text-slate-400">方向 / 占用保证金 / 减仓进度</div>
                   <div
                     className={`font-bold mt-0.5 ${
                       pos.side === 'LONG' ? 'text-emerald-400' : 'text-rose-400'
                     }`}
                   >
-                    {pos.side === 'LONG' ? '做多 LONG' : '做空 SHORT'} ·{' '}
-                    {(pos.sizeMultiplier * 100).toFixed(0)}%
+                    {pos.side === 'LONG' ? '多' : '空'} · $
+                    {pos.marginUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })} (
+                    {pos.marginPct.toFixed(1)}%) · 剩{pos.remainingPct}%
                   </div>
                 </div>
                 <div className="bg-slate-900/80 rounded p-2 border border-slate-800">

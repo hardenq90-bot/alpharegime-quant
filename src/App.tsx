@@ -623,11 +623,21 @@ export default function App() {
                   config={config}
                   feedStatus={feedStatus}
                   onRefreshLive={() => void syncBinanceLive()}
+                  paperState={paperState}
+                  onOpenPaperTab={() => setActiveTab('paper')}
                 />
                 {selectedState && (
                   <SymbolInspector
                     symbolState={selectedState}
                     config={config}
+                    sharedPaperPosition={
+                      paperState
+                        ? paperState.positions.find(
+                            (p) => p.symbol === selectedState.profile.symbol
+                          ) ?? null
+                        : undefined
+                    }
+                    sharedAccountEquity={paperState?.account.total_equity ?? 10000}
                     onInjectShock={handleInjectShock}
                   />
                 )}

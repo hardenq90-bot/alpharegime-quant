@@ -1303,7 +1303,10 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
                                 : 'bg-rose-500/15 text-rose-300'
                             }`}
                           >
-                            {t.side === 'LONG' ? '多' : '空'} {(t.sizeMultiplier * 100).toFixed(0)}%
+                            {t.side === 'LONG' ? '多' : '空'} ·{' '}
+                            {t.sizeMultiplier < 0.99
+                              ? `${(t.sizeMultiplier * 100).toFixed(0)}%轻仓`
+                              : '标准仓'}
                           </span>
                         </div>
                         <div className="text-[10px] text-slate-500">
