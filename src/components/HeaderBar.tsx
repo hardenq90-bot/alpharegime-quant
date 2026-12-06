@@ -3,7 +3,10 @@ import {
   Activity,
   BarChart3,
   Bot,
+  Cloud,
+  CloudOff,
   Cpu,
+  Loader2,
   Pause,
   Play,
   Radio,
@@ -15,6 +18,7 @@ import {
 import type { DataSourceMode, LiveFeedStatus } from '../engine/binanceFeed.ts';
 import type { MacroTimeframe } from '../engine/types.ts';
 import type { PaperStateResponse } from '../services/paperApi.ts';
+import type { CloudSyncStatus } from '../services/paperCloudSync.ts';
 
 export type ActiveTab = 'scanner' | 'backtest' | 'paper';
 
@@ -40,6 +44,8 @@ interface HeaderBarProps {
   paperError: string | null;
   paperBusy: boolean;
   onToggleAutoPaper: (enabled: boolean) => void;
+  cloudSyncStatus: CloudSyncStatus;
+  onSyncNow: () => void;
 }
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
@@ -64,6 +70,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   paperError,
   paperBusy,
   onToggleAutoPaper,
+  cloudSyncStatus,
+  onSyncNow,
 }) => {
   const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
 
@@ -226,6 +234,45 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 </button>
               )}
             </span>
+          </div>
+
+          {/* Supabase Cloud Sync Status Pill + Manual "立即同步" Button */}
+          <div
+            data-testid="cloud-sync-bar"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] whitespace-nowrap ${
+              cloudSyncStatus.kind === 'SYNCED'
+                ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                : cloudSyncStatus.kind === 'SYNCING'
+                  ? 'bg-cyan-500/10 border-cyan-500/35 text-cyan-300'
+                  : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
+            }`}
+            title={
+              cloudSyncStatus.detail ??
+              (cloudSyncStatus.lastSyncedAt
+                ? `最近同步: ${new Date(cloudSyncStatus.lastSyncedAt).toLocaleTimeString('zh-CN', { hour12: false })} (每 15 秒自动防冲突同步)`
+                : 'Supabase paper_account_state 云端实时同步')
+            }
+          >
+            {cloudSyncStatus.kind === 'SYNCING' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : cloudSyncStatus.kind === 'SYNCED' ? (
+              <Cloud className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <CloudOff className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span className="font-medium">{cloudSyncStatus.label}</span>
+            <button
+              type="button"
+              onClick={onSyncNow}
+              disabled={cloudSyncStatus.kind === 'SYNCING'}
+              className="ml-1 pl-1.5 border-l border-current/25 inline-flex items-center gap-1 hover:underline cursor-pointer disabled:opacity-50 font-semibold"
+              title="立即与 Supabase 云端双向同步账户状态"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${cloudSyncStatus.kind === 'SYNCING' ? 'animate-spin' : ''}`}
+              />
+              <span>立即同步</span>
+            </button>
           </div>
 
           {/* Scanner-only Data Source Switcher */}

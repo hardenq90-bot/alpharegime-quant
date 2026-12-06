@@ -19,6 +19,7 @@ import type {
   PaperAccount,
   PaperStateResponse,
 } from '../services/paperApi.ts';
+import type { CloudSyncStatus } from '../services/paperCloudSync.ts';
 import type { MarketRegime } from '../engine/types.ts';
 import { formatPrice, RegimeBadge } from './RegimeBadge.tsx';
 
@@ -26,6 +27,8 @@ interface PaperTradingViewProps {
   paperState: PaperStateResponse | null;
   backendError: string | null;
   busyAction: string | null;
+  cloudSyncStatus: CloudSyncStatus;
+  onSyncNow: () => void;
   onToggleAuto: (enabled: boolean) => void;
   onUpdateConfig: (patch: Partial<PaperAccount>) => void;
   onResetAccount: (initialBalance: number) => void;
@@ -50,6 +53,8 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
   paperState,
   backendError,
   busyAction,
+  cloudSyncStatus,
+  onSyncNow,
   onToggleAuto,
   onUpdateConfig,
   onResetAccount,
@@ -177,7 +182,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-bold text-slate-100">
-                  全自动模拟盘交易引擎 (Isolated 逐仓 · SQLite 持久化)
+                  全自动模拟盘交易引擎 (Isolated 逐仓 · Supabase 云端同步 + 本地兜底)
                 </h2>
                 <span
                   className={`text-[11px] font-mono-num px-2 py-0.5 rounded border ${
@@ -231,7 +236,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
               type="button"
               onClick={onReplayRecent}
               disabled={busyAction !== null || !acct.auto_enabled}
-              title="使用最近 24 小时真实 Binance 15m K 线逐根走完自动开仓、1.5R减仓保本与ATR移动止盈并实时落盘 SQLite"
+              title="使用最近 24 小时真实 Binance 15m K 线逐根走完自动开仓、1.5R减仓保本与ATR移动止盈并同步至云端"
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 hover:bg-cyan-500/25 cursor-pointer disabled:opacity-40"
             >
               <FastForward className="w-3.5 h-3.5" />
@@ -239,6 +244,27 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Helpful Supabase Permission Hint when table needs anon GRANT/RLS */}
+        {cloudSyncStatus.kind === 'PERMISSION_ERROR' && (
+          <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-1">
+              <div className="font-semibold">
+                Supabase `paper_account_state` 表尚未开放 anon 读写权限（当前已使用本地 localStorage 离线兜底，不影响交易）：
+              </div>
+              <code className="block text-[11px] font-mono-num text-amber-100/90 bg-slate-950/80 px-2 py-1 rounded border border-amber-500/25">
+                GRANT SELECT, INSERT, UPDATE ON public.paper_account_state TO anon;
+              </code>
+            </div>
+            <button
+              type="button"
+              onClick={onSyncNow}
+              className="px-3 py-1.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-100 hover:bg-amber-500/30 cursor-pointer shrink-0 font-medium"
+            >
+              授权后点击重新同步
+            </button>
+          </div>
+        )}
       </div>
 
       {/* 6 Virtual Account KPI Cards */}
@@ -475,7 +501,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
         <div className="2xl:col-span-7 bg-[#0d121c] border border-slate-800/90 rounded-xl p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              模拟盘账户净值曲线 (SQLite 实时落盘 · {eqChart.pts.length} 个快照点)
+              模拟盘账户净值曲线 (云端实时同步 · {eqChart.pts.length} 个快照点)
             </h3>
             {hoveredSnap && (
               <span className="text-[11px] font-mono-num text-cyan-300">
@@ -784,7 +810,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
       <div className="bg-[#0d121c] border border-slate-800/90 rounded-xl overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-800 bg-[#101624] flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
-            自动成交历史表 (已落盘 SQLite · 共 {stats.total_trades} 笔)
+            自动成交历史表 (云端同步 + 本地兜底 · 共 {stats.total_trades} 笔)
           </h3>
           <span className="text-[11px] font-mono-num text-slate-400">
             已实现净盈亏:{' '}

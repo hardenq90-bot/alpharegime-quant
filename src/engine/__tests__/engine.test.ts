@@ -26,6 +26,12 @@ import { generateMultiRegimeSeries, SYMBOL_POOL } from '../marketSimulator.ts';
 import { runBacktestComparison } from '../backtester.ts';
 import { exportTradesToCsv, parseCustomCandlesData } from '../binanceFeed.ts';
 import { runParameterGridOptimization } from '../optimizer.ts';
+import {
+  buildPaperStateResponse,
+  closePaperPosition,
+  createDefaultPaperDoc,
+  openPaperPosition,
+} from '../localPaperEngine.ts';
 
 function makeMacroIndicator(overrides: Partial<MacroIndicators> = {}): MacroIndicators {
   return {
@@ -582,4 +588,71 @@ test('CSV/JSON Custom Importer & Exporter + Grid Optimizer', () => {
   );
   const csvOut = exportTradesToCsv(bundle.results.DYNAMIC_ROUTER.trades);
   assert.ok(csvOut.startsWith('trade_id,symbol,side,strategy,'));
+});
+
+test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, 5/5 block, 1.5R partial & exact conservation', () => {
+  let doc = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, 'test-client');
+
+  const specs: Array<[string, 'LONG' | 'SHORT', number, number, string, 'TRENDING' | 'RANGING' | 'EXTREME_SENTIMENT', number]> = [
+    ['BTCUSDT', 'LONG', 46000, 45300, 'BREAKOUT_MOMENTUM', 'TRENDING', 1.0],
+    ['ETHUSDT', 'SHORT', 1420, 1445, 'BOLLINGER_RSI_MEAN_REVERSION', 'RANGING', 1.0],
+    ['SOLUSDT', 'LONG', 60, 58.8, 'BREAKOUT_MOMENTUM', 'TRENDING', 1.0],
+    ['BNBUSDT', 'SHORT', 450, 458, 'BOLLINGER_RSI_MEAN_REVERSION', 'RANGING', 1.0],
+    ['DOGEUSDT', 'SHORT', 0.048, 0.049, 'EXTREME_FUNDING_REVERSAL', 'EXTREME_SENTIMENT', 0.5],
+  ];
+
+  for (const [symbol, side, rawPrice, stopLoss, originStrategy, entryRegime, sizeMultiplier] of specs) {
+    const res = openPaperPosition(doc, {
+      symbol,
+      side,
+      rawPrice,
+      stopLoss,
+      takeProfit: null,
+      originStrategy,
+      entryRegime,
+      sizeMultiplier,
+    });
+    assert.equal(res.error, null, `Should open ${symbol}, got ${res.error}`);
+    assert.ok(res.position);
+    if (entryRegime === 'EXTREME_SENTIMENT') {
+      assert.ok(res.position.isolated_margin <= 1000.01, 'Extreme sentiment margin must be <= 10%');
+    } else {
+      assert.ok(res.position.isolated_margin <= 2000.01, 'Normal margin must be <= 20%');
+    }
+    doc = res.doc;
+  }
+
+  // 6th position must be hard blocked at 5/5
+  const blocked = openPaperPosition(doc, {
+    symbol: 'XRPUSDT',
+    side: 'LONG',
+    rawPrice: 0.77,
+    stopLoss: 0.75,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+  });
+  assert.equal(blocked.position, null);
+  assert.ok((blocked.error ?? '').includes('5/5'));
+  doc = blocked.doc;
+
+  // 40% partial close on BTCUSDT -> remaining 60% + exact conservation
+  const btcPos = doc.positions.find((p) => p.symbol === 'BTCUSDT')!;
+  const pClose = closePaperPosition(doc, {
+    positionId: btcPos.id,
+    rawExitPrice: btcPos.entry_price + 1.5 * btcPos.initial_risk_r,
+    exitRegime: 'TRENDING',
+    closeReason: '1.5R 减仓 (40%) + 止损移至保本',
+    closeRatio: 0.4,
+  });
+  assert.ok(pClose.trade && pClose.trade.is_partial);
+  doc = pClose.doc;
+
+  const state = buildPaperStateResponse(doc);
+  const btcAfter = state.positions.find((p) => p.symbol === 'BTCUSDT')!;
+  assert.ok(Math.abs(btcAfter.remaining_ratio_pct - 60) < 0.01);
+
+  const sumMargin = state.positions.reduce((s, p) => s + p.isolated_margin, 0);
+  const diff = Math.abs(sumMargin + state.account.available_balance - state.account.wallet_balance);
+  assert.ok(diff < 1e-6, `Exact margin conservation violated: diff=${diff}`);
 });

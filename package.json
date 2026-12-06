@@ -10,6 +10,7 @@
     "test": "node --test src/engine/__tests__/engine.test.ts"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

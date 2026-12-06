@@ -7,6 +7,15 @@ import {
   computeMicroIndicatorsSeries,
 } from './engine/indicators.ts';
 import {
+  buildPaperStateResponse,
+  closePaperPosition,
+  createDefaultPaperDoc,
+  recomputeAccountDerived,
+  replayRecentLocalPaperWindow,
+  runLocalPaperScanCycle,
+} from './engine/localPaperEngine.ts';
+import type { MarketFeedInput, PersistedPaperDoc } from './engine/localPaperEngine.ts';
+import {
   generateMultiRegimeSeries,
   generateNextLiveCandle,
   SYMBOL_POOL,
@@ -25,19 +34,19 @@ import type {
   SymbolProfile,
 } from './engine/types.ts';
 import {
-  fetchPaperState,
-  manualClosePaperPosition,
   playAlertSound,
-  replayRecentWindow,
-  resetPaperAccount,
   sendDesktopNotification,
-  sendTestAlert,
-  syncEngineConfigToBackend,
-  toggleAutoPaper,
-  triggerScanNow,
-  updatePaperConfig,
 } from './services/paperApi.ts';
-import type { PaperAccount, PaperAlert, PaperStateResponse } from './services/paperApi.ts';
+import type { PaperAccount, PaperAlert } from './services/paperApi.ts';
+import {
+  getOrCreateClientId,
+  loadLocalPaperDoc,
+  pullPaperStateFromCloud,
+  pushPaperStateToCloud,
+  resolveSyncConflict,
+  saveLocalPaperDoc,
+} from './services/paperCloudSync.ts';
+import type { CloudSyncStatus } from './services/paperCloudSync.ts';
 import { ActiveTab, HeaderBar } from './components/HeaderBar.tsx';
 import { ScannerTable } from './components/ScannerTable.tsx';
 import { SymbolInspector } from './components/SymbolInspector.tsx';
@@ -142,8 +151,50 @@ function buildSimulatedScannerStates(config: EngineConfig): SymbolLiveState[] {
   });
 }
 
+async function dispatchBrowserWebhook(url: string, alert: PaperAlert): Promise<void> {
+  const clean = url.trim();
+  if (!clean) return;
+  const text = `[AlphaRegime 模拟盘] ${alert.title}\n标的: ${alert.symbol} | 级别: ${alert.severity}\n${alert.message}`;
+  const lower = clean.toLowerCase();
+  const payload =
+    lower.includes('oapi.dingtalk.com')
+      ? { msgtype: 'text', text: { content: text } }
+      : lower.includes('open.feishu.cn') || lower.includes('open.larksuite.com')
+        ? { msg_type: 'text', content: { text } }
+        : lower.includes('discord.com/api/webhooks')
+          ? { content: text }
+          : lower.includes('hooks.slack.com')
+            ? { text }
+            : { source: 'AlphaRegime', ...alert, text };
+
+  try {
+    await fetch(clean, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Ignore CORS/network errors on external webhook push
+  }
+}
+
 export default function App() {
-  const [config, setConfig] = useState<EngineConfig>({ ...DEFAULT_ENGINE_CONFIG });
+  const clientIdRef = useRef<string>(getOrCreateClientId());
+
+  // Hydrate pure-frontend Paper Trading state synchronously from localStorage (offline fallback)
+  const [paperDoc, setPaperDoc] = useState<PersistedPaperDoc>(() => {
+    const local = loadLocalPaperDoc();
+    if (local) return local;
+    const fresh = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, clientIdRef.current);
+    saveLocalPaperDoc(fresh);
+    return fresh;
+  });
+
+  const [config, setConfig] = useState<EngineConfig>(() => ({
+    ...DEFAULT_ENGINE_CONFIG,
+    ...paperDoc.engine_config,
+  }));
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('scanner');
   const [paramsOpen, setParamsOpen] = useState<boolean>(true);
   const [selectedSymbol, setSelectedSymbol] = useState<string>('BTCUSDT');
@@ -160,167 +211,233 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [speedMs, setSpeedMs] = useState<number>(1200);
   const stepCountRef = useRef<number>(0);
-  const configRef = useRef<EngineConfig>(config);
-  configRef.current = config;
 
-  // Auto Paper Trading backend state + alert toast queue
-  const [paperState, setPaperState] = useState<PaperStateResponse | null>(null);
-  const [paperError, setPaperError] = useState<string | null>(null);
   const [paperBusy, setPaperBusy] = useState<string | null>(null);
   const [toastAlerts, setToastAlerts] = useState<PaperAlert[]>([]);
-  const lastSeenAlertIdRef = useRef<number | null>(null);
+  const lastSeenAlertIdRef = useRef<number>(paperDoc.alerts[0]?.id ?? 0);
+
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>({
+    kind: 'SYNCING',
+    label: '同步中...',
+    detail: null,
+    lastSyncedAt: null,
+    lastDirection: 'NONE',
+  });
 
   const [symbolStates, setSymbolStates] = useState<SymbolLiveState[]>(() =>
-    buildSimulatedScannerStates(DEFAULT_ENGINE_CONFIG)
+    buildSimulatedScannerStates(config)
   );
 
-  // Process incoming Paper Trading state & trigger Desktop Popup + Sound on newly arrived backend alerts
-  const applyPaperState = useCallback((next: PaperStateResponse) => {
-    setPaperState(next);
-    setPaperError(null);
+  // Refs for stable interval/async callbacks without stale closures
+  const configRef = useRef<EngineConfig>(config);
+  configRef.current = config;
+  const paperDocRef = useRef<PersistedPaperDoc>(paperDoc);
+  paperDocRef.current = paperDoc;
+  const symbolStatesRef = useRef<SymbolLiveState[]>(symbolStates);
+  symbolStatesRef.current = symbolStates;
+  const uploadDebounceRef = useRef<number | null>(null);
+  const cloudSyncBusyRef = useRef<boolean>(false);
 
-    const incomingAlerts = next.alerts ?? [];
-    if (incomingAlerts.length === 0) return;
+  const paperState = useMemo(() => buildPaperStateResponse(paperDoc), [paperDoc]);
 
-    const newestId = incomingAlerts[0].id;
-    if (lastSeenAlertIdRef.current === null) {
-      lastSeenAlertIdRef.current = newestId;
-      return;
+  // Fire Desktop Notification + Sound + Toast + optional Webhook on newly emitted alerts
+  const notifyNewAlerts = useCallback((doc: PersistedPaperDoc) => {
+    const alerts = doc.alerts;
+    if (alerts.length === 0) return;
+    const newestId = alerts[0].id;
+    if (newestId <= lastSeenAlertIdRef.current) return;
+
+    const fresh = alerts.filter((a) => a.id > lastSeenAlertIdRef.current).reverse();
+    lastSeenAlertIdRef.current = newestId;
+    if (fresh.length === 0) return;
+
+    const latest = fresh[fresh.length - 1];
+    if (doc.account.sound_enabled) playAlertSound(latest.severity);
+    if (doc.account.desktop_notify_enabled) {
+      sendDesktopNotification(latest.title, latest.message);
     }
+    if (doc.account.webhook_enabled && doc.account.webhook_url) {
+      void dispatchBrowserWebhook(doc.account.webhook_url, latest);
+    }
+    setToastAlerts((prev) => [...fresh.slice(-3), ...prev].slice(0, 4));
+    window.setTimeout(() => {
+      setToastAlerts((prev) => prev.filter((item) => !fresh.some((f) => f.id === item.id)));
+    }, 7000);
+  }, []);
 
-    if (newestId > lastSeenAlertIdRef.current) {
-      const fresh = incomingAlerts
-        .filter((a) => a.id > (lastSeenAlertIdRef.current ?? 0))
-        .reverse();
-      lastSeenAlertIdRef.current = newestId;
+  // Debounced (1000ms) cloud upload to Supabase `paper_account_state` (id = 'default')
+  const scheduleCloudUpload = useCallback((docToUpload: PersistedPaperDoc) => {
+    if (uploadDebounceRef.current !== null) {
+      window.clearTimeout(uploadDebounceRef.current);
+    }
+    setCloudSyncStatus((prev) => ({
+      ...prev,
+      kind: 'SYNCING',
+      label: '同步中...',
+    }));
+    uploadDebounceRef.current = window.setTimeout(async () => {
+      uploadDebounceRef.current = null;
+      const latest = paperDocRef.current.updated_at >= docToUpload.updated_at
+        ? paperDocRef.current
+        : docToUpload;
+      const res = await pushPaperStateToCloud(latest);
+      setCloudSyncStatus(res.status);
+    }, 1000);
+  }, []);
 
-      if (fresh.length > 0) {
-        const latest = fresh[fresh.length - 1];
-        if (next.account.sound_enabled) {
-          playAlertSound(latest.severity);
-        }
-        if (next.account.desktop_notify_enabled) {
-          sendDesktopNotification(latest.title, latest.message);
-        }
-        setToastAlerts((prev) => [...fresh.slice(-3), ...prev].slice(0, 4));
-        window.setTimeout(() => {
-          setToastAlerts((prev) => prev.filter((item) => !fresh.some((f) => f.id === item.id)));
-        }, 7000);
+  // Commit any local state change: immediate localStorage save + state update + optional 1s debounced Supabase upload
+  const commitPaperDoc = useCallback(
+    (nextDoc: PersistedPaperDoc, uploadToCloud: boolean) => {
+      const tagged: PersistedPaperDoc = {
+        ...nextDoc,
+        client_id: clientIdRef.current,
+      };
+      recomputeAccountDerived(tagged);
+      paperDocRef.current = tagged;
+      setPaperDoc(tagged);
+      saveLocalPaperDoc(tagged);
+      notifyNewAlerts(tagged);
+      if (uploadToCloud) {
+        scheduleCloudUpload(tagged);
       }
+    },
+    [notifyNewAlerts, scheduleCloudUpload]
+  );
+
+  // Adopt newer state pulled from Supabase (multi-device sync without re-uploading!)
+  const adoptCloudDoc = useCallback((cloudDoc: PersistedPaperDoc) => {
+    paperDocRef.current = cloudDoc;
+    setPaperDoc(cloudDoc);
+    saveLocalPaperDoc(cloudDoc);
+    lastSeenAlertIdRef.current = Math.max(
+      lastSeenAlertIdRef.current,
+      cloudDoc.alerts[0]?.id ?? 0
+    );
+    if (cloudDoc.engine_config) {
+      const mergedCfg = { ...DEFAULT_ENGINE_CONFIG, ...cloudDoc.engine_config };
+      setConfig(mergedCfg);
+      setSymbolStates((prev) =>
+        prev.map((st) =>
+          evaluateSymbolLiveState(
+            st.profile,
+            st.candles15m,
+            mergedCfg,
+            st.position,
+            st.closedTrades,
+            st.events,
+            false,
+            st.priceChange24hPct
+          )
+        )
+      );
     }
   }, []);
 
-  // Poll backend Auto Paper Trading state every 3.5 seconds
-  const pollPaperState = useCallback(async () => {
-    try {
-      const st = await fetchPaperState();
-      applyPaperState(st);
-    } catch (err) {
-      setPaperError(err instanceof Error ? err.message : '后端连接失败');
-    }
-  }, [applyPaperState]);
+  // Bidirectional cloud sync (used on startup, 15s anti-conflict poll, and manual "立即同步")
+  const syncWithCloud = useCallback(
+    async (pushIfLocalNewer: boolean) => {
+      if (cloudSyncBusyRef.current) return;
+      cloudSyncBusyRef.current = true;
+      setCloudSyncStatus((prev) => ({
+        ...prev,
+        kind: 'SYNCING',
+        label: '同步中...',
+      }));
+
+      try {
+        const pull = await pullPaperStateFromCloud(clientIdRef.current);
+        if (!pull.ok) {
+          setCloudSyncStatus(pull.status);
+          return;
+        }
+
+        const localDoc = paperDocRef.current;
+        const resolved = resolveSyncConflict(localDoc, pull.cloudDoc);
+
+        if (resolved.winner === 'CLOUD' && resolved.doc) {
+          adoptCloudDoc(resolved.doc);
+          setCloudSyncStatus({
+            kind: 'SYNCED',
+            label: '云端已同步',
+            detail: null,
+            lastSyncedAt: Date.now(),
+            lastDirection: 'PULL',
+          });
+        } else if (
+          pushIfLocalNewer &&
+          (!pull.cloudDoc || localDoc.updated_at > pull.cloudDoc.updated_at)
+        ) {
+          const pushRes = await pushPaperStateToCloud(localDoc);
+          setCloudSyncStatus(pushRes.status);
+        } else {
+          setCloudSyncStatus({
+            kind: 'SYNCED',
+            label: '云端已同步',
+            detail: null,
+            lastSyncedAt: Date.now(),
+            lastDirection: 'PULL',
+          });
+        }
+      } finally {
+        cloudSyncBusyRef.current = false;
+      }
+    },
+    [adoptCloudDoc]
+  );
+
+  // 1. Startup Pull + 2. Every 15s Anti-Conflict Cloud Polling
+  useEffect(() => {
+    void syncWithCloud(true);
+    const pollTimer = window.setInterval(() => {
+      // Skip polling overwrite while a local debounced push is pending
+      if (uploadDebounceRef.current !== null) return;
+      void syncWithCloud(false);
+    }, 15_000);
+    return () => {
+      window.clearInterval(pollTimer);
+      if (uploadDebounceRef.current !== null) {
+        window.clearTimeout(uploadDebounceRef.current);
+      }
+    };
+  }, [syncWithCloud]);
+
+  // Helper: convert current scanner SymbolLiveState[] into MarketFeedInput[]
+  const buildFeedsFromSymbols = useCallback(
+    (states: SymbolLiveState[]): MarketFeedInput[] =>
+      states.map((st) => ({
+        symbol: st.profile.symbol,
+        markPrice: st.candles15m[st.candles15m.length - 1]?.close ?? st.profile.basePrice,
+        candles15m: st.candles15m,
+        activeRegime: st.activeRegime,
+      })),
+    []
+  );
+
+  // Pure-frontend Auto-Execution Loop (scans every scan_interval_sec, default 10s)
+  const executePaperTick = useCallback(
+    (statesToScan?: SymbolLiveState[]) => {
+      const list = statesToScan ?? symbolStatesRef.current;
+      if (list.length === 0) return;
+      const feeds = buildFeedsFromSymbols(list);
+      const res = runLocalPaperScanCycle(paperDocRef.current, feeds, configRef.current);
+      // Upload immediately (1s debounced) whenever any open/partial/close/risk mutation occurs!
+      commitPaperDoc(res.doc, res.mutated);
+    },
+    [buildFeedsFromSymbols, commitPaperDoc]
+  );
 
   useEffect(() => {
-    void pollPaperState();
+    const intervalSec = Math.max(5, Math.min(60, paperDoc.account.scan_interval_sec || 10));
     const timer = window.setInterval(() => {
-      void pollPaperState();
-    }, 3500);
+      const cur = paperDocRef.current;
+      if (cur.account.auto_enabled || cur.positions.length > 0) {
+        executePaperTick();
+      }
+    }, intervalSec * 1000);
     return () => window.clearInterval(timer);
-  }, [pollPaperState]);
+  }, [paperDoc.account.scan_interval_sec, executePaperTick]);
 
-  // Paper Trading user actions
-  const handleToggleAutoPaper = useCallback(
-    async (enabled: boolean) => {
-      setPaperBusy('toggle');
-      try {
-        const st = await toggleAutoPaper(enabled);
-        applyPaperState(st);
-      } catch (err) {
-        setPaperError(err instanceof Error ? err.message : '切换失败');
-      } finally {
-        setPaperBusy(null);
-      }
-    },
-    [applyPaperState]
-  );
-
-  const handleUpdatePaperConfig = useCallback(
-    async (patch: Partial<PaperAccount>) => {
-      try {
-        const st = await updatePaperConfig(patch);
-        applyPaperState(st);
-      } catch (err) {
-        setPaperError(err instanceof Error ? err.message : '更新参数失败');
-      }
-    },
-    [applyPaperState]
-  );
-
-  const handleResetPaperAccount = useCallback(
-    async (initialBalance: number) => {
-      setPaperBusy('reset');
-      try {
-        const st = await resetPaperAccount(initialBalance);
-        lastSeenAlertIdRef.current = st.alerts[0]?.id ?? 0;
-        applyPaperState(st);
-      } catch (err) {
-        setPaperError(err instanceof Error ? err.message : '重置失败');
-      } finally {
-        setPaperBusy(null);
-      }
-    },
-    [applyPaperState]
-  );
-
-  const handlePaperScanNow = useCallback(async () => {
-    setPaperBusy('scan');
-    try {
-      const st = await triggerScanNow();
-      applyPaperState(st);
-    } catch (err) {
-      setPaperError(err instanceof Error ? err.message : '扫描失败');
-    } finally {
-      setPaperBusy(null);
-    }
-  }, [applyPaperState]);
-
-  const handleManualClosePaper = useCallback(
-    async (positionId: string) => {
-      setPaperBusy('close');
-      try {
-        const st = await manualClosePaperPosition(positionId);
-        applyPaperState(st);
-      } catch (err) {
-        setPaperError(err instanceof Error ? err.message : '平仓失败');
-      } finally {
-        setPaperBusy(null);
-      }
-    },
-    [applyPaperState]
-  );
-
-  const handleSendTestAlert = useCallback(async () => {
-    try {
-      await sendTestAlert();
-      await pollPaperState();
-    } catch (err) {
-      setPaperError(err instanceof Error ? err.message : '测试提醒失败');
-    }
-  }, [pollPaperState]);
-
-  const handleReplayRecent = useCallback(async () => {
-    setPaperBusy('replay');
-    try {
-      const st = await replayRecentWindow(96);
-      applyPaperState(st);
-    } catch (err) {
-      setPaperError(err instanceof Error ? err.message : '演练失败');
-    } finally {
-      setPaperBusy(null);
-    }
-  }, [applyPaperState]);
-
-  // Live Binance Scanner sync
+  // Live Binance Scanner sync (every 20s) + immediately refresh paper mark prices
   const syncBinanceLive = useCallback(async () => {
     setFeedStatus((prev) => ({
       ...prev,
@@ -334,36 +451,36 @@ export default function App() {
         throw new Error('无法获取任何 Binance 永续标的');
       }
       const curCfg = configRef.current;
-      setSymbolStates((prev) =>
-        SYMBOL_POOL.map((profile) => {
-          const liveCandles = bundle.candlesBySymbol[profile.symbol];
-          const prevSt = prev.find((s) => s.profile.symbol === profile.symbol);
-          if (!liveCandles) {
-            return (
-              prevSt ??
-              evaluateSymbolLiveState(
-                profile,
-                generateMultiRegimeSeries(profile, 2400).slice(-LIVE_HISTORY_BARS_15M),
-                curCfg,
-                null,
-                [],
-                [],
-                true
-              )
-            );
-          }
-          return evaluateSymbolLiveState(
-            profile,
-            liveCandles,
-            curCfg,
-            null,
-            [],
-            [],
-            true,
-            bundle.change24hBySymbol[profile.symbol]
+      const nextStates = SYMBOL_POOL.map((profile) => {
+        const liveCandles = bundle.candlesBySymbol[profile.symbol];
+        const prevSt = symbolStatesRef.current.find((s) => s.profile.symbol === profile.symbol);
+        if (!liveCandles) {
+          return (
+            prevSt ??
+            evaluateSymbolLiveState(
+              profile,
+              generateMultiRegimeSeries(profile, 2400).slice(-LIVE_HISTORY_BARS_15M),
+              curCfg,
+              null,
+              [],
+              [],
+              true
+            )
           );
-        })
-      );
+        }
+        return evaluateSymbolLiveState(
+          profile,
+          liveCandles,
+          curCfg,
+          null,
+          [],
+          [],
+          true,
+          bundle.change24hBySymbol[profile.symbol]
+        );
+      });
+      symbolStatesRef.current = nextStates;
+      setSymbolStates(nextStates);
       setFeedStatus({
         mode: 'BINANCE_LIVE',
         loading: false,
@@ -371,6 +488,9 @@ export default function App() {
         error: null,
         syncedSymbols: bundle.syncedCount,
       });
+
+      // Run a paper scan tick against freshly fetched live Binance prices
+      executePaperTick(nextStates);
     } catch (err) {
       setFeedStatus((prev) => ({
         ...prev,
@@ -379,25 +499,208 @@ export default function App() {
         error: err instanceof Error ? err.message : '网络异常',
       }));
     }
-  }, []);
+  }, [executePaperTick]);
 
   useEffect(() => {
     if (dataSource !== 'BINANCE_LIVE') return;
     void syncBinanceLive();
     const timer = window.setInterval(() => {
-      if (activeTab === 'scanner') {
-        void syncBinanceLive();
-      }
-    }, 25_000);
+      void syncBinanceLive();
+    }, 20_000);
     return () => window.clearInterval(timer);
-  }, [dataSource, activeTab, syncBinanceLive]);
+  }, [dataSource, syncBinanceLive]);
+
+  // ---------- Paper Trading User Actions (all auto-persist + 1s debounced Supabase upload!) ----------
+
+  const handleToggleAutoPaper = useCallback(
+    (enabled: boolean) => {
+      const ts = Date.now();
+      const cur = paperDocRef.current;
+      const nextId = Math.max(cur.next_alert_id || 1, (cur.alerts[0]?.id ?? 0) + 1);
+      const alert: PaperAlert = {
+        id: nextId,
+        created_at: ts,
+        event_type: 'AUTO_TOGGLE',
+        severity: 'INFO',
+        symbol: 'SYSTEM',
+        title: enabled ? '自动模拟交易已开启' : '自动模拟交易已暂停',
+        message: enabled
+          ? '已开启自动托管循环，所有交易变更将自动同步至 Supabase 云端。'
+          : '自动开平仓已暂停，您仍可随时手动市价平仓。',
+        webhook_status: 'LOCAL_ONLY',
+      };
+      const nextDoc: PersistedPaperDoc = {
+        ...cur,
+        updated_at: ts,
+        next_alert_id: nextId + 1,
+        account: { ...cur.account, auto_enabled: enabled },
+        alerts: [alert, ...cur.alerts].slice(0, 100),
+      };
+      commitPaperDoc(nextDoc, true);
+      if (enabled) {
+        executePaperTick();
+      }
+    },
+    [commitPaperDoc, executePaperTick]
+  );
+
+  const handleUpdatePaperConfig = useCallback(
+    (patch: Partial<PaperAccount>) => {
+      const ts = Date.now();
+      const cur = paperDocRef.current;
+      const safePatch = { ...patch };
+      if (safePatch.max_position_margin_pct !== undefined) {
+        safePatch.max_position_margin_pct = Math.min(20, Math.max(5, safePatch.max_position_margin_pct));
+      }
+      if (safePatch.max_concurrent_positions !== undefined) {
+        safePatch.max_concurrent_positions = Math.min(5, Math.max(1, Math.round(safePatch.max_concurrent_positions)));
+      }
+      const nextAcct: PaperAccount = { ...cur.account, ...safePatch };
+      if (
+        safePatch.initial_balance !== undefined &&
+        cur.positions.length === 0 &&
+        cur.trades.length === 0
+      ) {
+        nextAcct.wallet_balance = safePatch.initial_balance;
+        nextAcct.daily_start_equity = safePatch.initial_balance;
+      }
+      commitPaperDoc(
+        {
+          ...cur,
+          updated_at: ts,
+          account: nextAcct,
+        },
+        true
+      );
+    },
+    [commitPaperDoc]
+  );
+
+  const handleResetPaperAccount = useCallback(
+    (initialBalance: number) => {
+      const cur = paperDocRef.current;
+      const fresh = createDefaultPaperDoc(initialBalance, configRef.current, clientIdRef.current);
+      // Preserve user's toggle, leverage, fee/slippage & webhook settings across reset
+      fresh.account = {
+        ...fresh.account,
+        auto_enabled: cur.account.auto_enabled,
+        leverage: cur.account.leverage,
+        risk_per_trade_pct: cur.account.risk_per_trade_pct,
+        max_position_margin_pct: Math.min(20, cur.account.max_position_margin_pct),
+        max_concurrent_positions: Math.min(5, cur.account.max_concurrent_positions),
+        max_daily_loss_pct: cur.account.max_daily_loss_pct,
+        taker_fee_rate: cur.account.taker_fee_rate,
+        slippage_rate: cur.account.slippage_rate,
+        webhook_enabled: cur.account.webhook_enabled,
+        webhook_url: cur.account.webhook_url,
+        sound_enabled: cur.account.sound_enabled,
+        desktop_notify_enabled: cur.account.desktop_notify_enabled,
+      };
+      fresh.alerts = [
+        {
+          id: 1,
+          created_at: fresh.updated_at,
+          event_type: 'ACCOUNT_RESET',
+          severity: 'INFO',
+          symbol: 'ACCOUNT',
+          title: '模拟盘账户已重置',
+          message: `虚拟资金池已重置为 $${fresh.account.initial_balance.toFixed(2)} USDT，已同步更新云端状态。`,
+          webhook_status: 'LOCAL_ONLY',
+        },
+      ];
+      fresh.next_alert_id = 2;
+      lastSeenAlertIdRef.current = 0;
+      commitPaperDoc(fresh, true);
+    },
+    [commitPaperDoc]
+  );
+
+  const handlePaperScanNow = useCallback(async () => {
+    setPaperBusy('scan');
+    try {
+      if (dataSource === 'BINANCE_LIVE') {
+        await syncBinanceLive();
+      } else {
+        executePaperTick();
+      }
+    } finally {
+      setPaperBusy(null);
+    }
+  }, [dataSource, syncBinanceLive, executePaperTick]);
+
+  const handleManualClosePaper = useCallback(
+    (positionId: string) => {
+      const cur = paperDocRef.current;
+      const pos = cur.positions.find((p) => p.id === positionId);
+      if (!pos) return;
+      const liveSym = symbolStatesRef.current.find((s) => s.profile.symbol === pos.symbol);
+      const exitPrice =
+        liveSym?.candles15m[liveSym.candles15m.length - 1]?.close ?? pos.mark_price;
+      const exitRegime = liveSym?.activeRegime.regime ?? pos.last_observed_regime;
+
+      const { doc } = closePaperPosition(cur, {
+        positionId,
+        rawExitPrice: exitPrice,
+        exitRegime,
+        closeReason: '手动市价平仓',
+        closeRatio: 1.0,
+      });
+      commitPaperDoc(doc, true);
+    },
+    [commitPaperDoc]
+  );
+
+  const handleSendTestAlert = useCallback(() => {
+    const ts = Date.now();
+    const cur = paperDocRef.current;
+    const nextId = Math.max(cur.next_alert_id || 1, (cur.alerts[0]?.id ?? 0) + 1);
+    const testAlert: PaperAlert = {
+      id: nextId,
+      created_at: ts,
+      event_type: 'TEST_NOTIFICATION',
+      severity: 'INFO',
+      symbol: 'SYSTEM',
+      title: 'AlphaRegime 提醒通道测试',
+      message: '桌面弹窗、提示音与远程 Webhook 联动通道已就绪。',
+      webhook_status: cur.account.webhook_enabled && cur.account.webhook_url ? 'SENT' : 'LOCAL_ONLY',
+    };
+    commitPaperDoc(
+      {
+        ...cur,
+        updated_at: ts,
+        next_alert_id: nextId + 1,
+        alerts: [testAlert, ...cur.alerts].slice(0, 100),
+      },
+      true
+    );
+  }, [commitPaperDoc]);
+
+  const handleReplayRecent = useCallback(() => {
+    setPaperBusy('replay');
+    try {
+      const feeds = buildFeedsFromSymbols(symbolStatesRef.current);
+      const res = replayRecentLocalPaperWindow(
+        paperDocRef.current,
+        feeds,
+        configRef.current,
+        96
+      );
+      commitPaperDoc(res.doc, true);
+    } finally {
+      setPaperBusy(null);
+    }
+  }, [buildFeedsFromSymbols, commitPaperDoc]);
+
+  // ---------- Scanner & Parameter Controls ----------
 
   const handleChangeDataSource = useCallback((nextMode: DataSourceMode) => {
     setDataSource(nextMode);
     setIsPlaying(false);
     if (nextMode === 'SIMULATED') {
       stepCountRef.current = 0;
-      setSymbolStates(buildSimulatedScannerStates(configRef.current));
+      const simStates = buildSimulatedScannerStates(configRef.current);
+      symbolStatesRef.current = simStates;
+      setSymbolStates(simStates);
       setFeedStatus({
         mode: 'SIMULATED',
         loading: false,
@@ -408,25 +711,36 @@ export default function App() {
     }
   }, []);
 
-  // Re-evaluate scanner & sync Regime/Strategy thresholds to backend Paper Engine
-  const handleConfigChange = useCallback((nextConfig: EngineConfig) => {
-    setConfig(nextConfig);
-    setSymbolStates((prev) =>
-      prev.map((st) =>
-        evaluateSymbolLiveState(
-          st.profile,
-          st.candles15m,
-          nextConfig,
-          st.position,
-          st.closedTrades,
-          st.events,
-          false,
-          st.priceChange24hPct
+  const handleConfigChange = useCallback(
+    (nextConfig: EngineConfig) => {
+      setConfig(nextConfig);
+      setSymbolStates((prev) =>
+        prev.map((st) =>
+          evaluateSymbolLiveState(
+            st.profile,
+            st.candles15m,
+            nextConfig,
+            st.position,
+            st.closedTrades,
+            st.events,
+            false,
+            st.priceChange24hPct
+          )
         )
-      )
-    );
-    void syncEngineConfigToBackend(nextConfig).catch(() => {});
-  }, []);
+      );
+      // Persist strategy/regime parameters into shared cloud state (1s debounced)
+      const cur = paperDocRef.current;
+      commitPaperDoc(
+        {
+          ...cur,
+          updated_at: Date.now(),
+          engine_config: nextConfig,
+        },
+        true
+      );
+    },
+    [commitPaperDoc]
+  );
 
   const advanceBars = useCallback(
     (
@@ -440,8 +754,8 @@ export default function App() {
       stepCountRef.current = baseStep + barsToAdvance;
       const curCfg = configRef.current;
 
-      setSymbolStates((prevList) =>
-        prevList.map((st) => {
+      setSymbolStates((prevList) => {
+        const nextList = prevList.map((st) => {
           let candles15m = [...st.candles15m];
           let position = st.position;
           const closedTrades = [...st.closedTrades];
@@ -507,8 +821,10 @@ export default function App() {
             events,
             false
           );
-        })
-      );
+        });
+        symbolStatesRef.current = nextList;
+        return nextList;
+      });
     },
     []
   );
@@ -541,7 +857,9 @@ export default function App() {
   const handleResetSim = useCallback(() => {
     setIsPlaying(false);
     stepCountRef.current = 0;
-    setSymbolStates(buildSimulatedScannerStates(configRef.current));
+    const simStates = buildSimulatedScannerStates(configRef.current);
+    symbolStatesRef.current = simStates;
+    setSymbolStates(simStates);
   }, []);
 
   const selectedState = useMemo(
@@ -573,9 +891,11 @@ export default function App() {
         onToggleParams={() => setParamsOpen((v) => !v)}
         simTime={simTime}
         paperState={paperState}
-        paperError={paperError}
+        paperError={null}
         paperBusy={paperBusy !== null}
-        onToggleAutoPaper={(en) => void handleToggleAutoPaper(en)}
+        onToggleAutoPaper={handleToggleAutoPaper}
+        cloudSyncStatus={cloudSyncStatus}
+        onSyncNow={() => void syncWithCloud(true)}
       />
 
       {/* Floating Live Alert Toasts */}
@@ -631,13 +951,11 @@ export default function App() {
                     symbolState={selectedState}
                     config={config}
                     sharedPaperPosition={
-                      paperState
-                        ? paperState.positions.find(
-                            (p) => p.symbol === selectedState.profile.symbol
-                          ) ?? null
-                        : undefined
+                      paperState.positions.find(
+                        (p) => p.symbol === selectedState.profile.symbol
+                      ) ?? null
                     }
-                    sharedAccountEquity={paperState?.account.total_equity ?? 10000}
+                    sharedAccountEquity={paperState.account.total_equity}
                     onInjectShock={handleInjectShock}
                   />
                 )}
@@ -651,15 +969,17 @@ export default function App() {
             {activeTab === 'paper' && (
               <PaperTradingView
                 paperState={paperState}
-                backendError={paperError}
+                backendError={null}
                 busyAction={paperBusy}
-                onToggleAuto={(en) => void handleToggleAutoPaper(en)}
-                onUpdateConfig={(patch) => void handleUpdatePaperConfig(patch)}
-                onResetAccount={(bal) => void handleResetPaperAccount(bal)}
+                cloudSyncStatus={cloudSyncStatus}
+                onSyncNow={() => void syncWithCloud(true)}
+                onToggleAuto={handleToggleAutoPaper}
+                onUpdateConfig={handleUpdatePaperConfig}
+                onResetAccount={handleResetPaperAccount}
                 onScanNow={() => void handlePaperScanNow()}
-                onManualClose={(id) => void handleManualClosePaper(id)}
-                onSendTestAlert={() => void handleSendTestAlert()}
-                onReplayRecent={() => void handleReplayRecent()}
+                onManualClose={handleManualClosePaper}
+                onSendTestAlert={handleSendTestAlert}
+                onReplayRecent={handleReplayRecent}
               />
             )}
           </div>
