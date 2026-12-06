@@ -253,7 +253,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                 Supabase `paper_account_state` 表尚未开放 anon 读写权限（当前已使用本地 localStorage 离线兜底，不影响交易）：
               </div>
               <code className="block text-[11px] font-mono-num text-amber-100/90 bg-slate-950/80 px-2 py-1 rounded border border-amber-500/25">
-                GRANT SELECT, INSERT, UPDATE ON public.paper_account_state TO anon;
+                GRANT SELECT, INSERT, UPDATE ON public.paper_account_state TO anon; ALTER TABLE public.paper_account_state DISABLE ROW LEVEL SECURITY;
               </code>
             </div>
             <button

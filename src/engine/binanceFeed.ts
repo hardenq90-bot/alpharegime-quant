@@ -209,6 +209,7 @@ export interface BinanceLiveBundle {
   syncedCount: number;
   failedSymbols: string[];
   syncedAt: number;
+  exchangeSource?: 'BINANCE' | 'OKX_FALLBACK';
 }
 
 /**
@@ -295,7 +296,138 @@ export async function fetchBinancePerpBundle(
     syncedCount: Object.keys(candlesBySymbol).length,
     failedSymbols,
     syncedAt: Date.now(),
+    exchangeSource: 'BINANCE',
   };
+}
+
+const OKX_API_BASE = 'https://www.okx.com';
+
+function toOkxSwapInstId(symbol: string): string {
+  const base = symbol.replace(/USDT$/i, '');
+  return `${base}-USDT-SWAP`;
+}
+
+/**
+ * Fetches USDT-M perpetual swap candles + live funding rate + OI from OKX public REST API.
+ * Used as an automatic failover when Binance returns HTTP 451 (e.g., on GitHub Actions US runners).
+ */
+export async function fetchOkxPerpBundle(
+  profiles: SymbolProfile[],
+  bars15m = 360
+): Promise<BinanceLiveBundle> {
+  const candlesBySymbol: Record<string, Candle[]> = {};
+  const change24hBySymbol: Record<string, number> = {};
+  const liveFundingBySymbol: Record<string, number> = {};
+  const failedSymbols: string[] = [];
+
+  const pagesNeeded = Math.max(1, Math.min(4, Math.ceil(bars15m / 100)));
+
+  const batchSize = 3;
+  for (let b = 0; b < profiles.length; b += batchSize) {
+    const batch = profiles.slice(b, b + batchSize);
+    await Promise.all(
+      batch.map(async (profile) => {
+        const instId = toOkxSwapInstId(profile.symbol);
+        try {
+          // Paginate OKX 15m candles (max 100 per call, newest first)
+          const rawRows: string[][] = [];
+          let afterTs: string | undefined = undefined;
+          for (let p = 0; p < pagesNeeded; p++) {
+            const url: string = afterTs
+              ? `${OKX_API_BASE}/api/v5/market/candles?instId=${instId}&bar=15m&limit=100&after=${afterTs}`
+              : `${OKX_API_BASE}/api/v5/market/candles?instId=${instId}&bar=15m&limit=100`;
+            const res: { code: string; data: string[][] } = await fetchJsonWithTimeout<{
+              code: string;
+              data: string[][];
+            }>(url);
+            if (!res?.data || res.data.length === 0) break;
+            rawRows.push(...res.data);
+            afterTs = res.data[res.data.length - 1][0];
+            if (res.data.length < 100) break;
+          }
+
+          if (rawRows.length < 100) {
+            failedSymbols.push(profile.symbol);
+            return;
+          }
+
+          const [frRes, oiRes, tickRes] = await Promise.all([
+            fetchJsonWithTimeout<{ code: string; data: Array<{ fundingRate: string }> }>(
+              `${OKX_API_BASE}/api/v5/public/funding-rate?instId=${instId}`
+            ).catch(() => null),
+            fetchJsonWithTimeout<{ code: string; data: Array<{ oiCcy: string; oiUsd?: string }> }>(
+              `${OKX_API_BASE}/api/v5/public/open-interest?instType=SWAP&instId=${instId}`
+            ).catch(() => null),
+            fetchJsonWithTimeout<{ code: string; data: Array<{ last: string; open24h: string }> }>(
+              `${OKX_API_BASE}/api/v5/market/ticker?instId=${instId}`
+            ).catch(() => null),
+          ]);
+
+          const liveFunding = parseFloat(frRes?.data?.[0]?.fundingRate ?? '0') || 0;
+          const lastPx = parseFloat(tickRes?.data?.[0]?.last ?? rawRows[0][4]) || profile.basePrice;
+          const open24h = parseFloat(tickRes?.data?.[0]?.open24h ?? String(lastPx)) || lastPx;
+          const chg24h = open24h > 0 ? ((lastPx - open24h) / open24h) * 100 : 0;
+          const oiUsd =
+            parseFloat(oiRes?.data?.[0]?.oiUsd ?? '0') ||
+            (parseFloat(oiRes?.data?.[0]?.oiCcy ?? '0') * lastPx) ||
+            profile.baseOiUsd;
+
+          // Deduplicate and sort ascending by timestamp
+          const byTs = new Map<number, Candle>();
+          for (const row of rawRows) {
+            const ts = Number(row[0]);
+            if (!Number.isFinite(ts)) continue;
+            byTs.set(ts, {
+              timestamp: ts,
+              open: parseFloat(row[1]),
+              high: parseFloat(row[2]),
+              low: parseFloat(row[3]),
+              close: parseFloat(row[4]),
+              volume: parseFloat(row[5]),
+              fundingRate: liveFunding,
+              openInterest: oiUsd,
+            });
+          }
+
+          const sorted = [...byTs.values()].sort((a, b) => a.timestamp - b.timestamp);
+          candlesBySymbol[profile.symbol] = sorted;
+          change24hBySymbol[profile.symbol] = chg24h;
+          liveFundingBySymbol[profile.symbol] = liveFunding;
+        } catch {
+          failedSymbols.push(profile.symbol);
+        }
+      })
+    );
+  }
+
+  return {
+    candlesBySymbol,
+    change24hBySymbol,
+    liveFundingBySymbol,
+    syncedCount: Object.keys(candlesBySymbol).length,
+    failedSymbols,
+    syncedAt: Date.now(),
+    exchangeSource: 'OKX_FALLBACK',
+  };
+}
+
+/**
+ * Fetches live perpetual futures bundle from Binance first, automatically failing over to OKX
+ * when Binance blocks the runner region (e.g., HTTP 451 on GitHub Actions US runners).
+ */
+export async function fetchPerpBundleWithFailover(
+  profiles: SymbolProfile[],
+  bars15m = 360
+): Promise<BinanceLiveBundle> {
+  try {
+    const binance = await fetchBinancePerpBundle(profiles, bars15m);
+    if (binance.syncedCount > 0) {
+      return binance;
+    }
+  } catch {
+    // Fall through to OKX failover
+  }
+  return fetchOkxPerpBundle(profiles, bars15m);
 }
 
 export interface ParsedCustomDataset {

@@ -29,6 +29,9 @@ export interface CloudSyncStatus {
 }
 
 export function getOrCreateClientId(): string {
+  if (typeof window === 'undefined') {
+    return 'github-actions-cloud-runner';
+  }
   try {
     const existing = window.localStorage.getItem(CLIENT_ID_KEY);
     if (existing) return existing;
@@ -41,6 +44,7 @@ export function getOrCreateClientId(): string {
 }
 
 export function loadLocalPaperDoc(): PersistedPaperDoc | null {
+  if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(LOCAL_PAPER_STORAGE_KEY);
     if (!raw) return null;
@@ -52,6 +56,7 @@ export function loadLocalPaperDoc(): PersistedPaperDoc | null {
 }
 
 export function saveLocalPaperDoc(doc: PersistedPaperDoc): void {
+  if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(LOCAL_PAPER_STORAGE_KEY, JSON.stringify(doc));
   } catch {
@@ -172,11 +177,21 @@ function classifySupabaseError(err: { code?: string; message?: string } | null):
 } {
   const code = err?.code || '';
   const msg = err?.message || '云端请求失败';
-  if (code === '42501' || msg.toLowerCase().includes('permission denied')) {
+  const lower = msg.toLowerCase();
+  if (lower.includes('row-level security')) {
+    return {
+      kind: 'PERMISSION_ERROR',
+      label: '云端RLS待放行 (本地兜底)',
+      detail:
+        'Supabase paper_account_state 已开启 RLS 但缺少 anon 写入策略（42501），请在 SQL Editor 放行 id=default 策略或关闭 RLS',
+    };
+  }
+  if (code === '42501' || lower.includes('permission denied')) {
     return {
       kind: 'PERMISSION_ERROR',
       label: '云端待授权 (本地兜底)',
-      detail: 'Supabase paper_account_state 表尚未授予 anon 读写权限（42501），当前已使用 localStorage 离线兜底',
+      detail:
+        'Supabase paper_account_state 表尚未授予 anon 读写权限（42501），当前已使用 localStorage 离线兜底',
     };
   }
   return {

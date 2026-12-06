@@ -1,0 +1,166 @@
+/**
+ * AlphaRegime Headless 24/7 Cloud Auto Paper Trading Runner
+ * Executed locally (`npm run cloud:run`) or every 5 minutes via GitHub Actions.
+ *
+ * Flow:
+ * 1. Pull latest `id = 'default'` account state from Supabase `paper_account_state`
+ *    (initializes a fresh 10,000 USDT isolated-margin account if cloud row does not exist yet).
+ * 2. Fetch live USDT-M perpetual 15m klines, funding rates & OI from Binance Futures
+ *    (with automatic OKX Perpetual failover if the cloud runner IP hits Binance HTTP 451).
+ * 3. Run the exact shared Market Regime Detector (1H/4H), Strategy Router, Isolated-Margin
+ *    Risk Engine (<=20% / <=10% margin cap, <=5 positions, 1.5R 40% partial close + BE,
+ *    2.0xATR trailing, 1.0xATR High-Vol tighten, daily -5% loss lock, liquidation guard).
+ * 4. Optional async Webhook notification push for any newly opened/reduced/closed/blocked events.
+ * 5. Write updated account state + latest `updated_at` + cloud run summary back to Supabase.
+ */
+
+import { fetchPerpBundleWithFailover } from '../src/engine/binanceFeed.ts';
+import {
+  buildPaperStateResponse,
+  createDefaultPaperDoc,
+  runLocalPaperScanCycle,
+} from '../src/engine/localPaperEngine.ts';
+import type { MarketFeedInput, PersistedPaperDoc } from '../src/engine/localPaperEngine.ts';
+import { SYMBOL_POOL } from '../src/engine/marketSimulator.ts';
+import { DEFAULT_ENGINE_CONFIG } from '../src/engine/types.ts';
+import {
+  pullPaperStateFromCloud,
+  pushPaperStateToCloud,
+} from '../src/services/paperCloudSync.ts';
+import type { PaperAlert } from '../src/services/paperApi.ts';
+
+const RUNNER_CLIENT_ID = process.env.GITHUB_RUN_ID
+  ? `gha-runner-${process.env.GITHUB_RUN_ID}`
+  : 'local-cloud-runner';
+
+async function pushWebhookIfConfigured(
+  url: string,
+  alerts: PaperAlert[]
+): Promise<void> {
+  const clean = url.trim();
+  if (!clean || alerts.length === 0) return;
+
+  const lower = clean.toLowerCase();
+  for (const al of alerts) {
+    const text = `[AlphaRegime 云端托管] ${al.title}\n标的: ${al.symbol} | 级别: ${al.severity}\n${al.message}`;
+    const payload = lower.includes('oapi.dingtalk.com')
+      ? { msgtype: 'text', text: { content: text } }
+      : lower.includes('open.feishu.cn') || lower.includes('open.larksuite.com')
+        ? { msg_type: 'text', content: { text } }
+        : lower.includes('discord.com/api/webhooks')
+          ? { content: text }
+          : lower.includes('hooks.slack.com')
+            ? { text }
+            : { source: 'AlphaRegime-CloudRunner', ...al, text };
+    try {
+      await fetch(clean, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      // Never fail cloud cycle due to external webhook timeout
+    }
+  }
+}
+
+async function main(): Promise<void> {
+  const startedAt = Date.now();
+  const startedIso = new Date(startedAt).toISOString();
+  console.log(`[AlphaRegime Cloud Runner] Started at ${startedIso} (client=${RUNNER_CLIENT_ID})`);
+
+  // Step 1: Pull latest state from Supabase `paper_account_state` (id = 'default')
+  const pullRes = await pullPaperStateFromCloud(RUNNER_CLIENT_ID);
+  if (!pullRes.ok) {
+    throw new Error(
+      `Failed to read Supabase paper_account_state: [${pullRes.status.kind}] ${pullRes.status.detail ?? pullRes.status.label}`
+    );
+  }
+
+  let doc: PersistedPaperDoc;
+  if (pullRes.cloudDoc) {
+    doc = pullRes.cloudDoc;
+    console.log(
+      `[Step 1] Loaded cloud account: equity=$${doc.account.total_equity.toFixed(2)}, ` +
+        `wallet=$${doc.account.wallet_balance.toFixed(2)}, positions=${doc.positions.length}/${doc.account.max_concurrent_positions}, ` +
+        `auto_enabled=${doc.account.auto_enabled}, updated_at=${new Date(doc.updated_at).toISOString()}`
+    );
+  } else {
+    doc = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, RUNNER_CLIENT_ID);
+    console.log('[Step 1] Cloud record id="default" not found; initialized fresh $10,000 USDT account.');
+  }
+
+  const prevLatestAlertId = doc.alerts[0]?.id ?? 0;
+  const engineCfg = { ...DEFAULT_ENGINE_CONFIG, ...doc.engine_config };
+
+  // Step 2: Pull live perpetual futures market data (Binance primary, OKX automatic failover)
+  const barsNeeded = engineCfg.macroTimeframe === '4H' ? 960 : 360;
+  const marketBundle = await fetchPerpBundleWithFailover(SYMBOL_POOL, barsNeeded);
+  if (marketBundle.syncedCount === 0) {
+    throw new Error('Unable to fetch live market klines from both Binance and OKX.');
+  }
+
+  console.log(
+    `[Step 2] Market data synced via ${marketBundle.exchangeSource ?? 'BINANCE'}: ` +
+      `${marketBundle.syncedCount}/${SYMBOL_POOL.length} symbols` +
+      (marketBundle.failedSymbols.length > 0
+        ? ` (failed: ${marketBundle.failedSymbols.join(', ')})`
+        : '')
+  );
+
+  const feeds: MarketFeedInput[] = [];
+  for (const profile of SYMBOL_POOL) {
+    const candles15m = marketBundle.candlesBySymbol[profile.symbol];
+    if (!candles15m || candles15m.length < 60) continue;
+    feeds.push({
+      symbol: profile.symbol,
+      markPrice: candles15m[candles15m.length - 1].close,
+      candles15m,
+    });
+  }
+
+  // Step 3: Execute one complete Regime Detection + Risk Check + Position Monitoring + Auto Entry cycle
+  const nowTs = Date.now();
+  const cycle = runLocalPaperScanCycle(doc, feeds, engineCfg, nowTs);
+  const nextDoc = cycle.doc;
+  nextDoc.client_id = RUNNER_CLIENT_ID;
+  nextDoc.updated_at = nowTs;
+
+  const sourceTag = marketBundle.exchangeSource === 'OKX_FALLBACK' ? 'OKX备用源' : 'Binance实盘';
+  const modeTag = nextDoc.account.auto_enabled ? '云端自动托管' : '云端盯盘(自动开仓暂停)';
+  nextDoc.last_scan_summary = `[${modeTag}·${sourceTag}] ${cycle.doc.last_scan_summary}`;
+
+  // Step 4: Dispatch webhook notifications for any newly emitted trade/risk alerts
+  const newAlerts = nextDoc.alerts.filter((a) => a.id > prevLatestAlertId).reverse();
+  if (nextDoc.account.webhook_enabled && nextDoc.account.webhook_url && newAlerts.length > 0) {
+    await pushWebhookIfConfigured(nextDoc.account.webhook_url, newAlerts);
+  }
+
+  // Step 5: Persist updated state back to Supabase `paper_account_state` (id = 'default')
+  const pushRes = await pushPaperStateToCloud(nextDoc);
+  if (!pushRes.ok) {
+    throw new Error(
+      `Failed to write Supabase paper_account_state: [${pushRes.status.kind}] ${pushRes.status.detail ?? pushRes.status.label}`
+    );
+  }
+
+  const finalState = buildPaperStateResponse(nextDoc);
+  const a = finalState.account;
+  const elapsedMs = Date.now() - startedAt;
+
+  console.log(
+    `[Step 3-5] Synced to Supabase successfully in ${elapsedMs}ms!\n` +
+      `  Summary          : ${nextDoc.last_scan_summary}\n` +
+      `  Total Equity     : $${a.total_equity.toFixed(2)} (${a.total_return_pct >= 0 ? '+' : ''}${a.total_return_pct.toFixed(2)}%)\n` +
+      `  Wallet Balance   : $${a.wallet_balance.toFixed(2)}\n` +
+      `  Used / Available : $${a.used_margin.toFixed(2)} / $${a.available_balance.toFixed(2)} (diff=$${Math.abs(a.used_margin + a.available_balance - a.wallet_balance).toFixed(6)})\n` +
+      `  Open Positions   : ${finalState.positions.length}/${a.max_concurrent_positions}\n` +
+      `  Trades Executed  : opened=${cycle.opened}, partial_1.5R=${cycle.partialClosed}, closed=${cycle.closed}, total_history=${finalState.stats.total_trades}\n` +
+      `  Updated At (UTC) : ${new Date(nextDoc.updated_at).toISOString()}`
+  );
+}
+
+main().catch((err) => {
+  console.error('[AlphaRegime Cloud Runner] FATAL ERROR:', err instanceof Error ? err.message : err);
+  process.exit(1);
+});
