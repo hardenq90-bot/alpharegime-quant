@@ -1,0 +1,818 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertOctagon,
+  CheckCircle2,
+  CircleDashed,
+  Flame,
+  Layers,
+  ShieldCheck,
+  TrendingUp,
+  Zap,
+} from 'lucide-react';
+import { computeMicroIndicatorsSeries } from '../engine/indicators.ts';
+import { evaluateRegimeSeries } from '../engine/regimeDetector.ts';
+import type {
+  EngineConfig,
+  MarketRegime,
+  RegimeSnapshot,
+  SymbolLiveState,
+} from '../engine/types.ts';
+import {
+  formatPrice,
+  formatUsd,
+  REGIME_COLORS,
+  RegimeBadge,
+  StrategyPill,
+} from './RegimeBadge.tsx';
+
+interface SymbolInspectorProps {
+  symbolState: SymbolLiveState;
+  config: EngineConfig;
+  onInjectShock: (
+    symbol: string,
+    kind: MarketRegime | 'BULL_BREAKOUT' | 'BEAR_BREAKDOWN'
+  ) => void;
+}
+
+export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
+  symbolState,
+  config,
+  onInjectShock,
+}) => {
+  const [chartMode, setChartMode] = useState<'MACRO' | 'EXEC_15M'>('MACRO');
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const macroCandles =
+    config.macroTimeframe === '4H' ? symbolState.candles4h : symbolState.candles1h;
+
+  const { snapshots } = useMemo(
+    () =>
+      evaluateRegimeSeries(
+        symbolState.profile.symbol,
+        config.macroTimeframe,
+        macroCandles,
+        config
+      ),
+    [symbolState.profile.symbol, config, macroCandles]
+  );
+
+  const microAll = useMemo(
+    () => computeMicroIndicatorsSeries(symbolState.candles15m, config.breakoutLookbackBars),
+    [symbolState.candles15m, config.breakoutLookbackBars]
+  );
+
+  // Macro chart slice (64 bars)
+  const visMacroCount = Math.min(64, snapshots.length);
+  const macroOffset = Math.max(0, snapshots.length - visMacroCount);
+  const visSnaps: RegimeSnapshot[] = snapshots.slice(macroOffset);
+  const visMacroCandles = macroCandles.slice(macroOffset);
+
+  // 15m execution chart slice (72 bars = 18 hours)
+  const visMicroCount = Math.min(72, microAll.length);
+  const microOffset = Math.max(0, microAll.length - visMicroCount);
+  const visMicro = microAll.slice(microOffset);
+  const visMicroCandles = symbolState.candles15m.slice(microOffset);
+
+  const latestSnap = symbolState.activeRegime;
+  const pos = symbolState.position;
+  const latestPrice = symbolState.candles15m[symbolState.candles15m.length - 1]?.close ?? 0;
+
+  const width = 820;
+  const height = 276;
+  const padL = 12;
+  const padR = 68;
+  const padT = 14;
+  const padB = chartMode === 'EXEC_15M' ? 54 : 26;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  // Price bounds for active chart mode
+  const { minP, maxP, maxVol } = useMemo(() => {
+    let mn = Infinity;
+    let mx = -Infinity;
+    let mv = 1;
+    if (chartMode === 'MACRO') {
+      for (let i = 0; i < visMacroCandles.length; i++) {
+        const c = visMacroCandles[i];
+        const ind = visSnaps[i].indicators;
+        mn = Math.min(mn, c.low, ind.bollinger.lower, ind.ema20, ind.ema60);
+        mx = Math.max(mx, c.high, ind.bollinger.upper, ind.ema20, ind.ema60);
+      }
+    } else {
+      for (let i = 0; i < visMicroCandles.length; i++) {
+        const c = visMicroCandles[i];
+        const m = visMicro[i];
+        mn = Math.min(mn, c.low, m.bollinger.lower, m.prevLow20);
+        mx = Math.max(mx, c.high, m.bollinger.upper, m.prevHigh20);
+        if (c.volume > mv) mv = c.volume;
+      }
+    }
+    if (pos) {
+      mn = Math.min(mn, pos.currentStopLoss, pos.entryPrice, pos.takeProfit ?? pos.entryPrice);
+      mx = Math.max(mx, pos.currentStopLoss, pos.entryPrice, pos.takeProfit ?? pos.entryPrice);
+    }
+    if (!Number.isFinite(mn) || !Number.isFinite(mx) || mx <= mn) {
+      return { minP: 0, maxP: 100, maxVol: 1 };
+    }
+    const pad = (mx - mn) * 0.08;
+    return { minP: mn - pad, maxP: mx + pad, maxVol: mv };
+  }, [chartMode, visMacroCandles, visSnaps, visMicroCandles, visMicro, pos]);
+
+  const activeLen = chartMode === 'MACRO' ? visMacroCandles.length : visMicroCandles.length;
+  const xOf = (i: number) =>
+    padL + (activeLen > 1 ? (i / (activeLen - 1)) * plotW : plotW / 2);
+  const yOf = (p: number) => padT + ((maxP - p) / Math.max(1e-9, maxP - minP)) * plotH;
+  const stepW = activeLen > 1 ? plotW / (activeLen - 1) : 12;
+  const candleW = Math.max(3, Math.min(9, stepW * 0.6));
+
+  const buildMacroPath = (getter: (s: RegimeSnapshot) => number) =>
+    visSnaps
+      .map((s, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(getter(s)).toFixed(1)}`)
+      .join(' ');
+
+  const buildMicroPath = (getter: (m: (typeof visMicro)[number]) => number) =>
+    visMicro
+      .map((m, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(getter(m)).toFixed(1)}`)
+      .join(' ');
+
+  const activeMacroHover =
+    chartMode === 'MACRO' && hoverIdx !== null && visSnaps[hoverIdx]
+      ? visSnaps[hoverIdx]
+      : latestSnap;
+  const activeMicroHover =
+    chartMode === 'EXEC_15M' && hoverIdx !== null && visMicro[hoverIdx]
+      ? visMicro[hoverIdx]
+      : visMicro[visMicro.length - 1];
+
+  const isDualResonant = symbolState.regime1h.regime === symbolState.regime4h.regime;
+
+  return (
+    <div className="bg-[#0d121c] border border-slate-800/90 rounded-xl overflow-hidden">
+      {/* Inspector Header + Shock Test Controls */}
+      <div className="px-4 py-3 border-b border-slate-800 bg-[#101624] flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2">
+            <span className="text-base font-bold font-mono-num text-slate-100">
+              {symbolState.profile.symbol}
+            </span>
+            <span className="text-xs font-mono-num text-cyan-300 font-semibold">
+              ${formatPrice(latestPrice)}
+            </span>
+          </div>
+          <RegimeBadge
+            regime={latestSnap.regime}
+            trendDirection={latestSnap.trendDirection}
+            sentimentBias={latestSnap.sentimentBias}
+            hysteresisActive={latestSnap.hysteresisActive}
+            debounceCurrent={latestSnap.debounceProgress.current}
+            debounceRequired={latestSnap.debounceProgress.required}
+          />
+          <span className="text-xs text-slate-400 hidden lg:inline">
+            {latestSnap.triggerReason}
+          </span>
+        </div>
+
+        {/* Interactive Shock Injection Toolbar */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] text-slate-500 mr-1">风控冲击压测:</span>
+          <button
+            type="button"
+            onClick={() => onInjectShock(symbolState.profile.symbol, 'HIGH_VOLATILITY')}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/35 hover:bg-rose-500/25 transition-colors cursor-pointer"
+          >
+            <AlertOctagon className="w-3 h-3" />
+            <span>高危波动冲击</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onInjectShock(symbolState.profile.symbol, 'EXTREME_SENTIMENT')}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-purple-500/15 text-purple-300 border border-purple-500/35 hover:bg-purple-500/25 transition-colors cursor-pointer"
+          >
+            <Flame className="w-3 h-3" />
+            <span>极端情绪过热</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onInjectShock(symbolState.profile.symbol, 'BULL_BREAKOUT')}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25 transition-colors cursor-pointer"
+          >
+            <TrendingUp className="w-3 h-3" />
+            <span>放量多头突破</span>
+          </button>
+        </div>
+      </div>
+
+      {/* 1H / 4H Dual-Timeframe Resonance Bar */}
+      <div className="px-4 py-2 bg-[#0b1019] border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+            <Layers className="w-3.5 h-3.5 text-cyan-400" />
+            1H / 4H 双周期共振诊断:
+          </span>
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] font-mono-num text-slate-400">1H:</span>
+            <RegimeBadge
+              regime={symbolState.regime1h.regime}
+              trendDirection={symbolState.regime1h.trendDirection}
+              compact
+            />
+            <span className="text-[11px] font-mono-num text-slate-400">
+              (ADX {symbolState.regime1h.indicators.adx14.toFixed(1)})
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] font-mono-num text-slate-400">4H:</span>
+            <RegimeBadge
+              regime={symbolState.regime4h.regime}
+              trendDirection={symbolState.regime4h.trendDirection}
+              compact
+            />
+            <span className="text-[11px] font-mono-num text-slate-400">
+              (ADX {symbolState.regime4h.indicators.adx14.toFixed(1)})
+            </span>
+          </div>
+          <span
+            className={`text-[11px] px-2 py-0.5 rounded font-medium ${
+              isDualResonant
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                : 'bg-amber-500/12 text-amber-300 border border-amber-500/30'
+            }`}
+          >
+            {isDualResonant ? '双周期同态共振' : '大小周期分歧（以选定主周期路由）'}
+          </span>
+        </div>
+
+        {/* Chart Mode Switcher: Macro Regime vs 15m Execution */}
+        <div className="flex items-center bg-slate-900 p-0.5 rounded-md border border-slate-800">
+          <button
+            type="button"
+            onClick={() => {
+              setChartMode('MACRO');
+              setHoverIdx(null);
+            }}
+            className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer transition-colors ${
+              chartMode === 'MACRO'
+                ? 'bg-cyan-500/20 text-cyan-300'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            大周期 ({config.macroTimeframe} 状态色带)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setChartMode('EXEC_15M');
+              setHoverIdx(null);
+            }}
+            className={`px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer transition-colors ${
+              chartMode === 'EXEC_15M'
+                ? 'bg-cyan-500/20 text-cyan-300'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            执行周期 (15m + 放量柱)
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content Grid */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-slate-800/80">
+        {/* Left: Interactive K-Line Chart (7 cols) */}
+        <div className="xl:col-span-7 p-4 space-y-3">
+          {/* Chart Legend & Hover Readout */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num">
+            {chartMode === 'MACRO' ? (
+              <>
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-cyan-400">
+                    ― EMA20: {formatPrice(activeMacroHover.indicators.ema20)}
+                  </span>
+                  <span className="text-amber-400">
+                    ― EMA60: {formatPrice(activeMacroHover.indicators.ema60)}
+                  </span>
+                  <span className="text-slate-400">
+                    BB(20,2): {formatPrice(activeMacroHover.indicators.bollinger.lower)} ~{' '}
+                    {formatPrice(activeMacroHover.indicators.bollinger.upper)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 text-slate-400">
+                  <span>
+                    ADX: <strong className="text-slate-200">{activeMacroHover.indicators.adx14.toFixed(1)}</strong>
+                  </span>
+                  <span>
+                    RSI: <strong className="text-slate-200">{activeMacroHover.indicators.rsi14.toFixed(1)}</strong>
+                  </span>
+                  <span>
+                    FR:{' '}
+                    <strong className="text-slate-200">
+                      {(activeMacroHover.indicators.fundingRate * 100).toFixed(4)}%
+                    </strong>
+                  </span>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-emerald-400">
+                    ┈ 20根高点: {formatPrice(activeMicroHover?.prevHigh20 ?? 0)}
+                  </span>
+                  <span className="text-rose-400">
+                    ┈ 20根低点: {formatPrice(activeMicroHover?.prevLow20 ?? 0)}
+                  </span>
+                  <span className="text-cyan-400">
+                    ― EMA20: {formatPrice(activeMicroHover?.ema20 ?? 0)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 text-slate-400">
+                  <span>
+                    量比:{' '}
+                    <strong
+                      className={
+                        (activeMicroHover?.volumeRatio ?? 0) >= config.breakoutVolumeMult
+                          ? 'text-emerald-300'
+                          : 'text-slate-200'
+                      }
+                    >
+                      {(activeMicroHover?.volumeRatio ?? 0).toFixed(2)}×
+                    </strong>
+                  </span>
+                  <span>
+                    15m RSI:{' '}
+                    <strong className="text-slate-200">
+                      {(activeMicroHover?.rsi14 ?? 50).toFixed(1)}
+                    </strong>
+                  </span>
+                  <span>
+                    15m ATR:{' '}
+                    <strong className="text-slate-200">
+                      {formatPrice(activeMicroHover?.atr14 ?? 0)}
+                    </strong>
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* SVG Chart */}
+          <div className="relative bg-[#090d14] border border-slate-800/80 rounded-lg overflow-hidden">
+            <svg
+              viewBox={`0 0 ${width} ${height}`}
+              className="w-full h-[276px] select-none"
+              onMouseLeave={() => setHoverIdx(null)}
+            >
+              {/* Regime Background Bands (Macro Mode) */}
+              {chartMode === 'MACRO' &&
+                visSnaps.map((snap, i) => {
+                  const bx = xOf(i) - stepW / 2;
+                  const fill =
+                    snap.regime === 'TRENDING' && snap.trendDirection === 'BEAR'
+                      ? 'rgba(56, 189, 248, 0.14)'
+                      : REGIME_COLORS[snap.regime].ribbon;
+                  return (
+                    <rect
+                      key={`bg-${i}`}
+                      x={Math.max(padL, bx)}
+                      y={padT}
+                      width={stepW + 0.5}
+                      height={plotH}
+                      fill={fill}
+                    />
+                  );
+                })}
+
+              {/* Horizontal Grid + Right Price Axis */}
+              {[0, 0.25, 0.5, 0.75, 1].map((t, idx) => {
+                const y = padT + t * plotH;
+                const p = maxP - t * (maxP - minP);
+                return (
+                  <g key={`grid-${idx}`}>
+                    <line
+                      x1={padL}
+                      x2={width - padR}
+                      y1={y}
+                      y2={y}
+                      stroke="rgba(148,163,184,0.1)"
+                      strokeDasharray="3 3"
+                    />
+                    <text
+                      x={width - padR + 6}
+                      y={y + 3}
+                      fill="#94a3b8"
+                      fontSize="10"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {formatPrice(p)}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* Overlay Indicators */}
+              {chartMode === 'MACRO' ? (
+                <>
+                  <path
+                    d={buildMacroPath((s) => s.indicators.bollinger.upper)}
+                    fill="none"
+                    stroke="rgba(148, 163, 184, 0.35)"
+                    strokeWidth="1"
+                    strokeDasharray="3 3"
+                  />
+                  <path
+                    d={buildMacroPath((s) => s.indicators.bollinger.lower)}
+                    fill="none"
+                    stroke="rgba(148, 163, 184, 0.35)"
+                    strokeWidth="1"
+                    strokeDasharray="3 3"
+                  />
+                  <path
+                    d={buildMacroPath((s) => s.indicators.ema20)}
+                    fill="none"
+                    stroke="#22d3ee"
+                    strokeWidth="1.5"
+                  />
+                  <path
+                    d={buildMacroPath((s) => s.indicators.ema60)}
+                    fill="none"
+                    stroke="#f59e0b"
+                    strokeWidth="1.5"
+                  />
+                </>
+              ) : (
+                <>
+                  {/* Donchian 20-bar Breakout Channel */}
+                  <path
+                    d={buildMicroPath((m) => m.prevHigh20)}
+                    fill="none"
+                    stroke="rgba(16, 185, 129, 0.5)"
+                    strokeWidth="1.1"
+                    strokeDasharray="4 3"
+                  />
+                  <path
+                    d={buildMicroPath((m) => m.prevLow20)}
+                    fill="none"
+                    stroke="rgba(244, 63, 94, 0.5)"
+                    strokeWidth="1.1"
+                    strokeDasharray="4 3"
+                  />
+                  {/* Bollinger Bands (15m) */}
+                  <path
+                    d={buildMicroPath((m) => m.bollinger.upper)}
+                    fill="none"
+                    stroke="rgba(148, 163, 184, 0.25)"
+                    strokeWidth="1"
+                  />
+                  <path
+                    d={buildMicroPath((m) => m.bollinger.lower)}
+                    fill="none"
+                    stroke="rgba(148, 163, 184, 0.25)"
+                    strokeWidth="1"
+                  />
+                  <path
+                    d={buildMicroPath((m) => m.ema20)}
+                    fill="none"
+                    stroke="#22d3ee"
+                    strokeWidth="1.4"
+                  />
+                </>
+              )}
+
+              {/* Candlesticks */}
+              {(chartMode === 'MACRO' ? visMacroCandles : visMicroCandles).map((c, i) => {
+                const cx = xOf(i);
+                const isUp = c.close >= c.open;
+                const col = isUp ? '#10b981' : '#f43f5e';
+                const top = yOf(Math.max(c.open, c.close));
+                const bot = yOf(Math.min(c.open, c.close));
+                const bodyH = Math.max(1.5, bot - top);
+                return (
+                  <g key={`c-${i}`}>
+                    <line
+                      x1={cx}
+                      x2={cx}
+                      y1={yOf(c.high)}
+                      y2={yOf(c.low)}
+                      stroke={col}
+                      strokeWidth="1.2"
+                    />
+                    <rect
+                      x={cx - candleW / 2}
+                      y={top}
+                      width={candleW}
+                      height={bodyH}
+                      fill={col}
+                      rx="0.8"
+                    />
+                  </g>
+                );
+              })}
+
+              {/* Active Position Price Lines */}
+              {pos && (
+                <g>
+                  <line
+                    x1={padL}
+                    x2={width - padR}
+                    y1={yOf(pos.entryPrice)}
+                    y2={yOf(pos.entryPrice)}
+                    stroke="#38bdf8"
+                    strokeWidth="1.2"
+                    strokeDasharray="5 3"
+                  />
+                  <line
+                    x1={padL}
+                    x2={width - padR}
+                    y1={yOf(pos.currentStopLoss)}
+                    y2={yOf(pos.currentStopLoss)}
+                    stroke="#fb7185"
+                    strokeWidth="1.4"
+                    strokeDasharray="4 2"
+                  />
+                  {pos.takeProfit !== null && (
+                    <line
+                      x1={padL}
+                      x2={width - padR}
+                      y1={yOf(pos.takeProfit)}
+                      y2={yOf(pos.takeProfit)}
+                      stroke="#34d399"
+                      strokeWidth="1.2"
+                      strokeDasharray="4 2"
+                    />
+                  )}
+                </g>
+              )}
+
+              {/* Bottom Strip: Macro Regime Ribbon OR 15m Volume Surge Histogram */}
+              {chartMode === 'MACRO'
+                ? visSnaps.map((snap, i) => {
+                    const bx = xOf(i) - stepW / 2;
+                    const solidCol =
+                      snap.regime === 'TRENDING' && snap.trendDirection === 'BEAR'
+                        ? '#38bdf8'
+                        : REGIME_COLORS[snap.regime].hex;
+                    return (
+                      <rect
+                        key={`rib-${i}`}
+                        x={Math.max(padL, bx)}
+                        y={height - padB + 6}
+                        width={stepW + 0.5}
+                        height={7}
+                        fill={solidCol}
+                        opacity={0.85}
+                      />
+                    );
+                  })
+                : visMicro.map((m, i) => {
+                    const h = Math.max(2, (m.volume / maxVol) * 34);
+                    const isSurge = m.volumeRatio >= config.breakoutVolumeMult;
+                    const cx = xOf(i);
+                    return (
+                      <rect
+                        key={`vol-${i}`}
+                        x={cx - candleW / 2}
+                        y={height - 10 - h}
+                        width={candleW}
+                        height={h}
+                        fill={isSurge ? '#22d3ee' : 'rgba(100,116,139,0.45)'}
+                        rx="0.8"
+                      />
+                    );
+                  })}
+
+              {/* Hover Line */}
+              {hoverIdx !== null && (
+                <line
+                  x1={xOf(hoverIdx)}
+                  x2={xOf(hoverIdx)}
+                  y1={padT}
+                  y2={height - 8}
+                  stroke="rgba(226,232,240,0.45)"
+                  strokeWidth="1"
+                  strokeDasharray="2 2"
+                />
+              )}
+
+              {/* Mouse Hit Targets */}
+              {Array.from({ length: activeLen }).map((_, i) => (
+                <rect
+                  key={`hit-${i}`}
+                  x={xOf(i) - stepW / 2}
+                  y={padT}
+                  width={stepW}
+                  height={height - padT}
+                  fill="transparent"
+                  onMouseEnter={() => setHoverIdx(i)}
+                />
+              ))}
+            </svg>
+
+            {/* Bottom Legend */}
+            <div className="px-3 py-1.5 bg-[#0c111b] border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+              {chartMode === 'MACRO' ? (
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-1.5 rounded-sm bg-rose-500" /> 高危波动
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-1.5 rounded-sm bg-purple-500" /> 极端情绪
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-1.5 rounded-sm bg-emerald-500" /> 多头趋势
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-1.5 rounded-sm bg-sky-400" /> 空头趋势
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-1.5 rounded-sm bg-amber-400" /> 宽幅震荡
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-3">
+                  <span className="inline-flex items-center gap-1 text-cyan-300">
+                    <span className="w-2.5 h-2 rounded-sm bg-cyan-400" />
+                    放量柱 (≥ {config.breakoutVolumeMult.toFixed(1)}× 20均量)
+                  </span>
+                  <span>虚线通道：前 {config.breakoutLookbackBars} 根 15m 突破区间</span>
+                </div>
+              )}
+              <span className="font-mono-num">
+                OI: {formatUsd(activeMacroHover.indicators.openInterest)} (
+                {activeMacroHover.indicators.oiChangeRate >= 0 ? '+' : ''}
+                {(activeMacroHover.indicators.oiChangeRate * 100).toFixed(2)}%)
+              </span>
+            </div>
+          </div>
+
+          {/* Active Position Panel */}
+          <div className="p-3.5 rounded-lg bg-[#0b1019] border border-slate-800/90">
+            <div className="flex items-center justify-between mb-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-cyan-400" />
+                <span className="text-xs font-semibold text-slate-200">
+                  当前持仓与动态出场状态 (旧仓位保护机制)
+                </span>
+              </div>
+              <StrategyPill strategy={latestSnap.activeStrategy} compact />
+            </div>
+
+            {pos ? (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono-num">
+                <div className="bg-slate-900/80 rounded p-2 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">方向 / 仓位系数</div>
+                  <div
+                    className={`font-bold mt-0.5 ${
+                      pos.side === 'LONG' ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  >
+                    {pos.side === 'LONG' ? '做多 LONG' : '做空 SHORT'} ·{' '}
+                    {(pos.sizeMultiplier * 100).toFixed(0)}%
+                  </div>
+                </div>
+                <div className="bg-slate-900/80 rounded p-2 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">开仓均价 / 现价</div>
+                  <div className="text-slate-100 font-semibold mt-0.5">
+                    {formatPrice(pos.entryPrice)} → {formatPrice(latestPrice)}
+                  </div>
+                </div>
+                <div className="bg-slate-900/80 rounded p-2 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">当前止损 / 追踪规则</div>
+                  <div className="text-rose-300 font-semibold mt-0.5">
+                    {formatPrice(pos.currentStopLoss)}{' '}
+                    <span className="text-[10px] text-slate-400">
+                      {pos.tightenedByHighVol
+                        ? '(1.0×ATR收紧)'
+                        : pos.trailingAtrMult
+                          ? `(${pos.trailingAtrMult}×ATR)`
+                          : '(初始SL)'}
+                    </span>
+                  </div>
+                </div>
+                <div className="bg-slate-900/80 rounded p-2 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">止盈 / 分批状态</div>
+                  <div className="text-cyan-300 font-semibold mt-0.5">
+                    {pos.takeProfit !== null
+                      ? `固定 ${formatPrice(pos.takeProfit)}`
+                      : pos.partialTpDone
+                        ? '已1.5R平40%·保本'
+                        : '待1.5R平40%'}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="text-xs text-slate-400">
+                {latestSnap.entryLocked
+                  ? '当前处于【高危波动】状态，全局锁仓禁止开新单；等待振幅与 ATR 比值回落。'
+                  : `当前空仓，策略路由器正监听 15m K线信号，路由目标：${latestSnap.activeStrategy}`}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right: Priority 1->4 State Machine Diagnostics + Event Audit Trail (5 cols) */}
+        <div className="xl:col-span-5 p-4 flex flex-col gap-4">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5 text-cyan-400" />
+                优先级状态机判定明细 (P1 → P4)
+              </h3>
+              <span className="text-[11px] font-mono-num text-slate-400">
+                防抖: {latestSnap.debounceProgress.current}/{latestSnap.debounceProgress.required}
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              {latestSnap.ruleChecks.map((rule) => (
+                <div
+                  key={rule.priority}
+                  className={`p-2.5 rounded-lg border transition-colors ${
+                    rule.triggered
+                      ? 'bg-slate-800/75 border-cyan-500/45'
+                      : 'bg-[#0b1019] border-slate-800/70 opacity-75'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {rule.triggered ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      ) : (
+                        <CircleDashed className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                      )}
+                      <span
+                        className={`text-xs font-semibold ${
+                          rule.triggered ? 'text-slate-100' : 'text-slate-400'
+                        }`}
+                      >
+                        {rule.label}
+                      </span>
+                    </div>
+                    <span
+                      className={`text-[10px] font-mono-num px-1.5 py-0.5 rounded whitespace-nowrap ${
+                        rule.triggered
+                          ? 'bg-cyan-500/20 text-cyan-300 font-semibold'
+                          : 'bg-slate-900 text-slate-500'
+                      }`}
+                    >
+                      {rule.triggered ? '命中激活' : '未触发'}
+                    </span>
+                  </div>
+                  <div className="mt-1 pl-5.5 text-[11px] font-mono-num text-slate-400">
+                    {rule.detail}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex-1 flex flex-col min-h-[160px]">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 mb-2">
+              策略路由与风控执行日志 (最近 {Math.min(12, symbolState.events.length)} 条)
+            </h3>
+            <div className="flex-1 bg-[#090d14] border border-slate-800/80 rounded-lg p-2.5 overflow-y-auto max-h-[215px] space-y-1.5">
+              {symbolState.events.length === 0 ? (
+                <div className="text-xs text-slate-500 text-center py-8">
+                  暂无成交或风控事件，点击上方“高危波动冲击”测试零延迟熔断，或切换至“模拟压测盘”步进推演
+                </div>
+              ) : (
+                [...symbolState.events]
+                  .reverse()
+                  .slice(0, 12)
+                  .map((ev, idx) => {
+                    const badgeCol =
+                      ev.type === 'HIGH_VOL_LOCKDOWN' || ev.type === 'HIGH_VOL_STOP_TIGHTEN'
+                        ? 'text-rose-300 bg-rose-500/15 border-rose-500/30'
+                        : ev.type === 'OLD_POSITION_PROTECTED'
+                          ? 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30'
+                          : ev.type === 'PARTIAL_TP_1_5R' || ev.type === 'STOP_MOVED_BREAKEVEN'
+                            ? 'text-cyan-300 bg-cyan-500/15 border-cyan-500/30'
+                            : 'text-slate-300 bg-slate-800 border-slate-700';
+                    const timeStr = new Date(ev.timestamp)
+                      .toISOString()
+                      .slice(5, 16)
+                      .replace('T', ' ');
+                    return (
+                      <div
+                        key={`${ev.timestamp}-${idx}`}
+                        className="text-[11px] p-2 rounded bg-slate-900/60 border border-slate-800/60 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-semibold ${badgeCol}`}
+                          >
+                            {ev.type}
+                          </span>
+                          <span className="font-mono-num text-[10px] text-slate-500">
+                            {timeStr}
+                          </span>
+                        </div>
+                        <p className="text-slate-300 leading-snug">{ev.detail}</p>
+                      </div>
+                    );
+                  })
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

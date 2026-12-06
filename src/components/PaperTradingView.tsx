@@ -1,0 +1,932 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Bell,
+  Bot,
+  CheckCircle2,
+  FastForward,
+  Power,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  TrendingUp,
+  Volume2,
+  Wallet,
+  XCircle,
+} from 'lucide-react';
+import type {
+  PaperAccount,
+  PaperStateResponse,
+} from '../services/paperApi.ts';
+import type { MarketRegime } from '../engine/types.ts';
+import { formatPrice, RegimeBadge } from './RegimeBadge.tsx';
+
+interface PaperTradingViewProps {
+  paperState: PaperStateResponse | null;
+  backendError: string | null;
+  busyAction: string | null;
+  onToggleAuto: (enabled: boolean) => void;
+  onUpdateConfig: (patch: Partial<PaperAccount>) => void;
+  onResetAccount: (initialBalance: number) => void;
+  onScanNow: () => void;
+  onManualClose: (positionId: string) => void;
+  onSendTestAlert: () => void;
+  onReplayRecent: () => void;
+}
+
+const STRATEGY_CN: Record<string, string> = {
+  BREAKOUT_MOMENTUM: '放量突破动量',
+  BOLLINGER_RSI_MEAN_REVERSION: '布林带+RSI回归',
+  EXTREME_FUNDING_REVERSAL: '极端费率反转',
+  RISK_LOCKDOWN: '高危锁仓风控',
+};
+
+function fmtTime(ts: number): string {
+  return new Date(ts).toISOString().slice(5, 19).replace('T', ' ');
+}
+
+export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
+  paperState,
+  backendError,
+  busyAction,
+  onToggleAuto,
+  onUpdateConfig,
+  onResetAccount,
+  onScanNow,
+  onManualClose,
+  onSendTestAlert,
+  onReplayRecent,
+}) => {
+  const acct = paperState?.account;
+  const stats = paperState?.stats;
+  const positions = paperState?.positions ?? [];
+  const trades = paperState?.trades ?? [];
+  const snapshots = paperState?.equity_snapshots ?? [];
+  const alerts = paperState?.alerts ?? [];
+
+  const [initialInput, setInitialInput] = useState<string>(
+    String(acct?.initial_balance ?? 10000)
+  );
+  const [webhookUrlInput, setWebhookUrlInput] = useState<string>(acct?.webhook_url ?? '');
+  const [hoverSnapIdx, setHoverSnapIdx] = useState<number | null>(null);
+  const [notifyPerm, setNotifyPerm] = useState<string>(
+    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
+  );
+
+  // Keep input synced when account loads first time
+  React.useEffect(() => {
+    if (acct) {
+      setInitialInput(String(acct.initial_balance));
+      setWebhookUrlInput(acct.webhook_url || '');
+    }
+  }, [acct?.initial_balance, acct?.webhook_url]);
+
+  const requestDesktopPermission = async () => {
+    if (typeof Notification === 'undefined') return;
+    const perm = await Notification.requestPermission();
+    setNotifyPerm(perm);
+    if (perm === 'granted') {
+      onUpdateConfig({ desktop_notify_enabled: true });
+    }
+  };
+
+  // Equity SVG geometry
+  const eqChart = useMemo(() => {
+    const pts = snapshots.length > 0 ? snapshots : [];
+    const base = acct?.initial_balance ?? 10000;
+    let mn = base;
+    let mx = base;
+    for (const s of pts) {
+      if (s.total_equity < mn) mn = s.total_equity;
+      if (s.total_equity > mx) mx = s.total_equity;
+    }
+    const span = Math.max(mx - mn, base * 0.01);
+    return {
+      pts,
+      minY: mn - span * 0.15,
+      maxY: mx + span * 0.15,
+      base,
+    };
+  }, [snapshots, acct?.initial_balance]);
+
+  if (!paperState || !acct || !stats) {
+    return (
+      <div className="bg-[#0d121c] border border-slate-800 rounded-xl p-8 text-center space-y-3">
+        <Bot className="w-8 h-8 text-cyan-400 mx-auto animate-pulse" />
+        <h2 className="text-sm font-bold text-slate-100">
+          {backendError
+            ? '无法连接到全自动模拟盘后端服务 (FastAPI :8000)'
+            : '正在加载全自动模拟盘账户与 SQLite 持久化数据...'}
+        </h2>
+        {backendError && (
+          <p className="text-xs text-rose-400 font-mono-num">{backendError}</p>
+        )}
+        <button
+          type="button"
+          onClick={onScanNow}
+          className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 cursor-pointer"
+        >
+          重试连接
+        </button>
+      </div>
+    );
+  }
+
+  const svgW = 860;
+  const svgH = 210;
+  const padL = 64;
+  const padR = 16;
+  const padT = 16;
+  const padB = 22;
+  const plotW = svgW - padL - padR;
+  const plotH = svgH - padT - padB;
+  const xAt = (i: number) =>
+    padL + (eqChart.pts.length > 1 ? (i / (eqChart.pts.length - 1)) * plotW : plotW / 2);
+  const yAt = (v: number) =>
+    padT + ((eqChart.maxY - v) / Math.max(1e-6, eqChart.maxY - eqChart.minY)) * plotH;
+
+  const eqLineD = eqChart.pts
+    .map((p, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(p.total_equity).toFixed(1)}`)
+    .join(' ');
+  const eqAreaD =
+    eqChart.pts.length > 1
+      ? `${eqLineD} L${xAt(eqChart.pts.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)} L${xAt(0).toFixed(1)},${(padT + plotH).toFixed(1)} Z`
+      : '';
+
+  const hoveredSnap =
+    hoverSnapIdx !== null && eqChart.pts[hoverSnapIdx]
+      ? eqChart.pts[hoverSnapIdx]
+      : eqChart.pts[eqChart.pts.length - 1];
+
+  return (
+    <div className="space-y-5">
+      {/* Hero Control Banner */}
+      <div className="bg-[#0d121c] border border-slate-800/90 rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center border ${
+                acct.auto_enabled
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-slate-900 border-slate-700 text-slate-400'
+              }`}
+            >
+              <Bot className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-bold text-slate-100">
+                  全自动模拟盘交易引擎 (Isolated 逐仓 · SQLite 持久化)
+                </h2>
+                <span
+                  className={`text-[11px] font-mono-num px-2 py-0.5 rounded border ${
+                    acct.auto_enabled
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                      : 'bg-slate-800 text-slate-400 border-slate-700'
+                  }`}
+                >
+                  {acct.auto_enabled ? '自动托管运行中' : '自动托管已暂停'}
+                </span>
+                {acct.daily_loss_locked && (
+                  <span className="text-[11px] px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 font-semibold">
+                    单日亏损风控锁仓
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5 font-mono-num">
+                {paperState.last_scan_summary} · 累计扫描 {acct.total_scans} 次 · 费率{' '}
+                {(acct.taker_fee_rate * 100).toFixed(2)}% / 滑点{' '}
+                {(acct.slippage_rate * 100).toFixed(2)}%
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onToggleAuto(!acct.auto_enabled)}
+              disabled={busyAction !== null}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer border ${
+                acct.auto_enabled
+                  ? 'bg-rose-500/15 text-rose-300 border-rose-500/40 hover:bg-rose-500/25'
+                  : 'bg-emerald-500 text-slate-950 border-emerald-400 hover:bg-emerald-400 shadow-lg shadow-emerald-500/20'
+              }`}
+            >
+              <Power className="w-3.5 h-3.5" />
+              <span>{acct.auto_enabled ? '暂停自动托管' : '开启自动模拟交易'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onScanNow}
+              disabled={busyAction !== null}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-900 text-slate-200 border border-slate-700 hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'scan' ? 'animate-spin' : ''}`} />
+              <span>立即扫描实盘</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onReplayRecent}
+              disabled={busyAction !== null || !acct.auto_enabled}
+              title="使用最近 24 小时真实 Binance 15m K 线逐根走完自动开仓、1.5R减仓保本与ATR移动止盈并实时落盘 SQLite"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 hover:bg-cyan-500/25 cursor-pointer disabled:opacity-40"
+            >
+              <FastForward className="w-3.5 h-3.5" />
+              <span>{busyAction === 'replay' ? '24H 真实行情演练中...' : '24H 真实行情托管演练'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 6 Virtual Account KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3">
+        <div className="bg-[#0e1420] border border-slate-800 rounded-xl p-3.5">
+          <div className="text-[11px] text-slate-400 flex items-center justify-between">
+            <span>模拟账户总权益</span>
+            <Wallet className="w-3.5 h-3.5 text-cyan-400" />
+          </div>
+          <div className="text-lg font-bold font-mono-num text-slate-100 mt-1">
+            ${acct.total_equity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          </div>
+          <div
+            className={`text-[11px] font-mono-num mt-0.5 font-semibold ${
+              acct.total_return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+            }`}
+          >
+            累计 {acct.total_return_pct >= 0 ? '+' : ''}
+            {acct.total_return_pct.toFixed(2)}% (本金 ${acct.initial_balance.toLocaleString()})
+          </div>
+        </div>
+
+        <div className="bg-[#0e1420] border border-slate-800 rounded-xl p-3.5">
+          <div className="text-[11px] text-slate-400">可用余额 / 逐仓占用保证金</div>
+          <div className="text-lg font-bold font-mono-num text-slate-100 mt-1">
+            ${acct.available_balance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          </div>
+          <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+            已占用: <strong className="text-cyan-300">${acct.used_margin.toFixed(2)}</strong> ({positions.length}/{acct.max_concurrent_positions} 仓)
+          </div>
+        </div>
+
+        <div className="bg-[#0e1420] border border-slate-800 rounded-xl p-3.5">
+          <div className="text-[11px] text-slate-400">未实现盈亏 / 当日盈亏</div>
+          <div
+            className={`text-lg font-bold font-mono-num mt-1 ${
+              acct.unrealized_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+            }`}
+          >
+            {acct.unrealized_pnl >= 0 ? '+' : '-'}${Math.abs(acct.unrealized_pnl).toFixed(2)}
+          </div>
+          <div
+            className={`text-[11px] font-mono-num mt-0.5 ${
+              acct.daily_pnl_usd >= 0 ? 'text-emerald-400/90' : 'text-rose-400/90'
+            }`}
+          >
+            今日 {acct.daily_pnl_pct >= 0 ? '+' : ''}
+            {acct.daily_pnl_pct.toFixed(2)}% (限额 -{acct.max_daily_loss_pct}%)
+          </div>
+        </div>
+
+        <div className="bg-[#0e1420] border border-slate-800 rounded-xl p-3.5">
+          <div className="text-[11px] text-slate-400">累计胜率 (已平/减仓)</div>
+          <div className="text-lg font-bold font-mono-num text-slate-100 mt-1">
+            {stats.win_rate_pct.toFixed(1)}%
+          </div>
+          <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+            共 {stats.total_trades} 笔 ({stats.winning_trades} 胜 / {stats.losing_trades} 负)
+          </div>
+        </div>
+
+        <div className="bg-[#0e1420] border border-slate-800 rounded-xl p-3.5">
+          <div className="text-[11px] text-slate-400">盈亏比 / 最大回撤</div>
+          <div className="text-lg font-bold font-mono-num text-cyan-300 mt-1">
+            {stats.profit_loss_ratio.toFixed(2)}
+          </div>
+          <div className="text-[11px] font-mono-num text-rose-400 mt-0.5">
+            MaxDD -{stats.max_drawdown_pct.toFixed(2)}%
+          </div>
+        </div>
+
+        <div className="bg-[#0e1420] border border-slate-800 rounded-xl p-3.5">
+          <div className="text-[11px] text-slate-400">累计真实摩擦成本</div>
+          <div className="text-lg font-bold font-mono-num text-amber-300 mt-1">
+            -${(stats.total_fees + stats.total_slippage).toFixed(2)}
+          </div>
+          <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
+            费 -${stats.total_fees.toFixed(2)} / 滑 -${stats.total_slippage.toFixed(2)}
+          </div>
+        </div>
+      </div>
+
+      {/* Current Simulated Positions Table */}
+      <div className="bg-[#0d121c] border border-slate-800/90 rounded-xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-800 bg-[#101624] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <TrendingUp className="w-4 h-4 text-cyan-400" />
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+              当前模拟持仓表 ({positions.length} / {acct.max_concurrent_positions} · 逐仓模式)
+            </h3>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            实时跟踪初始止损、1.5R减仓保本、ATR移动止盈与预估强平价
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-slate-800 bg-[#0b1019] text-[11px] font-semibold text-slate-400 uppercase tracking-wider whitespace-nowrap">
+                <th className="py-2.5 px-4">币种 / 方向 / 杠杆</th>
+                <th className="py-2.5 px-3">触发策略 & 状态</th>
+                <th className="py-2.5 px-3 text-right">开仓均价</th>
+                <th className="py-2.5 px-3 text-right">实时标记价</th>
+                <th className="py-2.5 px-3 text-right">当前止损 / 追踪止盈</th>
+                <th className="py-2.5 px-3 text-right">保证金 / 预估强平价</th>
+                <th className="py-2.5 px-3 text-right">实时盈亏 (USD / %)</th>
+                <th className="py-2.5 px-4 text-right">人工干预</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60 font-mono-num">
+              {positions.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-8 text-center text-slate-500 font-sans">
+                    当前无模拟持仓。{acct.auto_enabled ? '后台托管循环正持续扫描 Binance 实盘 15m 信号，触发条件且通过风控检查后将自动开仓。' : '请点击顶部「开启自动模拟交易」启动后台托管循环。'}
+                  </td>
+                </tr>
+              ) : (
+                positions.map((pos) => (
+                  <tr key={pos.id} className="hover:bg-slate-800/35">
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-bold text-slate-100">{pos.symbol}</span>
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                            pos.side === 'LONG'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-rose-500/20 text-rose-300'
+                          }`}
+                        >
+                          {pos.side === 'LONG' ? '多' : '空'} {pos.leverage}×
+                        </span>
+                        <span className="text-[10px] px-1 py-0.5 rounded bg-slate-800 text-slate-400">
+                          逐仓
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">
+                        名义 ${pos.notional.toFixed(1)} · 仓位系数 {(pos.size_multiplier * 100).toFixed(0)}%
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 font-sans whitespace-nowrap">
+                      <div className="text-slate-200 font-medium">
+                        {STRATEGY_CN[pos.origin_strategy] ?? pos.origin_strategy}
+                      </div>
+                      <div className="flex items-center gap-1 mt-1">
+                        <RegimeBadge regime={pos.entry_regime as MarketRegime} compact />
+                        {pos.partial_tp_done && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300">
+                            已1.5R平40%·保本
+                          </span>
+                        )}
+                        {pos.tightened_by_high_vol && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">
+                            1.0×ATR收紧
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-right text-slate-200 whitespace-nowrap">
+                      ${formatPrice(pos.entry_price)}
+                    </td>
+                    <td className="py-3 px-3 text-right font-semibold text-cyan-300 whitespace-nowrap">
+                      ${formatPrice(pos.mark_price)}
+                    </td>
+                    <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <div className="text-rose-300 font-semibold">
+                        SL ${formatPrice(pos.current_stop_loss)}
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        {pos.take_profit !== null
+                          ? `固定TP $${formatPrice(pos.take_profit)}`
+                          : pos.trailing_atr_mult
+                            ? `${pos.trailing_atr_mult}×ATR 动态追踪`
+                            : `1.5R触发 $${formatPrice(
+                                pos.side === 'LONG'
+                                  ? pos.entry_price + 1.5 * pos.initial_risk_r
+                                  : pos.entry_price - 1.5 * pos.initial_risk_r
+                              )}`}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <div className="text-slate-200">${pos.isolated_margin.toFixed(2)}</div>
+                      <div className="text-[10px] text-amber-400 mt-0.5">
+                        强平 ${formatPrice(pos.liq_price)}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <div
+                        className={`font-bold text-sm ${
+                          pos.unrealized_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {pos.unrealized_pnl >= 0 ? '+' : '-'}$
+                        {Math.abs(pos.unrealized_pnl).toFixed(2)}
+                      </div>
+                      <div
+                        className={`text-[11px] ${
+                          pos.unrealized_roe_pct >= 0 ? 'text-emerald-400/90' : 'text-rose-400/90'
+                        }`}
+                      >
+                        {pos.unrealized_roe_pct >= 0 ? '+' : ''}
+                        {pos.unrealized_roe_pct.toFixed(2)}% ROE
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => onManualClose(pos.id)}
+                        disabled={busyAction !== null}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/40 hover:bg-rose-500/30 transition-colors cursor-pointer disabled:opacity-40"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>手动市价平仓</span>
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Equity Curve + Settings & Alerts 2-Column Grid */}
+      <div className="grid grid-cols-1 2xl:grid-cols-12 gap-4">
+        {/* Equity Curve Card */}
+        <div className="2xl:col-span-7 bg-[#0d121c] border border-slate-800/90 rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              模拟盘账户净值曲线 (SQLite 实时落盘 · {eqChart.pts.length} 个快照点)
+            </h3>
+            {hoveredSnap && (
+              <span className="text-[11px] font-mono-num text-cyan-300">
+                {fmtTime(hoveredSnap.timestamp)} UTC · 权益 ${hoveredSnap.total_equity.toFixed(2)} (浮盈亏{' '}
+                {hoveredSnap.unrealized_pnl >= 0 ? '+' : ''}
+                {hoveredSnap.unrealized_pnl.toFixed(2)})
+              </span>
+            )}
+          </div>
+
+          <div className="bg-[#090d14] border border-slate-800/80 rounded-lg overflow-hidden">
+            <svg
+              viewBox={`0 0 ${svgW} ${svgH}`}
+              className="w-full h-[210px] select-none"
+              onMouseLeave={() => setHoverSnapIdx(null)}
+            >
+              <defs>
+                <linearGradient id="paperEqGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.28" />
+                  <stop offset="100%" stopColor="#22d3ee" stopOpacity="0.01" />
+                </linearGradient>
+              </defs>
+
+              {[0, 0.25, 0.5, 0.75, 1].map((t, i) => {
+                const y = padT + t * plotH;
+                const val = eqChart.maxY - t * (eqChart.maxY - eqChart.minY);
+                return (
+                  <g key={`pg-${i}`}>
+                    <line
+                      x1={padL}
+                      x2={svgW - padR}
+                      y1={y}
+                      y2={y}
+                      stroke="rgba(148,163,184,0.1)"
+                      strokeDasharray="3 3"
+                    />
+                    <text
+                      x={padL - 8}
+                      y={y + 3}
+                      textAnchor="end"
+                      fill="#94a3b8"
+                      fontSize="10"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      ${val.toFixed(0)}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* Initial Capital Baseline */}
+              <line
+                x1={padL}
+                x2={svgW - padR}
+                y1={yAt(eqChart.base)}
+                y2={yAt(eqChart.base)}
+                stroke="rgba(245, 158, 11, 0.45)"
+                strokeDasharray="5 4"
+              />
+
+              {eqAreaD && <path d={eqAreaD} fill="url(#paperEqGrad)" />}
+              {eqLineD && (
+                <path
+                  d={eqLineD}
+                  fill="none"
+                  stroke="#22d3ee"
+                  strokeWidth="2.2"
+                  strokeLinejoin="round"
+                />
+              )}
+
+              {eqChart.pts.length === 1 && (
+                <circle
+                  cx={xAt(0)}
+                  cy={yAt(eqChart.pts[0].total_equity)}
+                  r={4.5}
+                  fill="#22d3ee"
+                />
+              )}
+
+              {hoverSnapIdx !== null && eqChart.pts[hoverSnapIdx] && (
+                <g>
+                  <line
+                    x1={xAt(hoverSnapIdx)}
+                    x2={xAt(hoverSnapIdx)}
+                    y1={padT}
+                    y2={padT + plotH}
+                    stroke="rgba(226,232,240,0.4)"
+                    strokeDasharray="2 2"
+                  />
+                  <circle
+                    cx={xAt(hoverSnapIdx)}
+                    cy={yAt(eqChart.pts[hoverSnapIdx].total_equity)}
+                    r={4}
+                    fill="#22d3ee"
+                    stroke="#090d14"
+                    strokeWidth="1.5"
+                  />
+                </g>
+              )}
+
+              {eqChart.pts.map((_, i) => {
+                const segW =
+                  eqChart.pts.length > 1 ? plotW / (eqChart.pts.length - 1) : plotW;
+                return (
+                  <rect
+                    key={`ph-${i}`}
+                    x={xAt(i) - segW / 2}
+                    y={padT}
+                    width={segW}
+                    height={plotH}
+                    fill="transparent"
+                    onMouseEnter={() => setHoverSnapIdx(i)}
+                  />
+                );
+              })}
+            </svg>
+          </div>
+        </div>
+
+        {/* Account Risk & Alert Settings */}
+        <div className="2xl:col-span-5 bg-[#0d121c] border border-slate-800/90 rounded-xl p-4 space-y-3.5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200 flex items-center gap-1.5">
+              <ShieldAlert className="w-4 h-4 text-amber-400" />
+              账户资金、逐仓风控与提醒联动设置
+            </h3>
+          </div>
+
+          {/* Initial Balance + One-Click Reset */}
+          <div className="flex flex-wrap items-end gap-2 p-2.5 rounded-lg bg-[#090d14] border border-slate-800">
+            <div className="flex-1 min-w-[140px]">
+              <label className="text-[10px] text-slate-400 block mb-1">
+                自定义初始资金 (USDT)
+              </label>
+              <input
+                type="number"
+                min={100}
+                step={500}
+                value={initialInput}
+                onChange={(e) => setInitialInput(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono-num text-slate-100"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => onUpdateConfig({ initial_balance: Math.max(100, Number(initialInput) || 10000) })}
+              className="px-3 py-1.5 rounded text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+            >
+              保存本金
+            </button>
+            <button
+              type="button"
+              onClick={() => onResetAccount(Math.max(100, Number(initialInput) || 10000))}
+              disabled={busyAction !== null}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded text-xs font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/40 hover:bg-rose-500/25 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>一键重置模拟账户</span>
+            </button>
+          </div>
+
+          {/* Core Risk Numeric Inputs */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">逐仓杠杆 (×)</div>
+              <input
+                type="number"
+                min={1}
+                max={25}
+                value={acct.leverage}
+                onChange={(e) =>
+                  onUpdateConfig({ leverage: Math.max(1, Math.min(25, Number(e.target.value) || 5)) })
+                }
+                className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
+              />
+            </div>
+            <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">单笔风险 (%)</div>
+              <input
+                type="number"
+                min={0.2}
+                max={10}
+                step={0.1}
+                value={acct.risk_per_trade_pct}
+                onChange={(e) =>
+                  onUpdateConfig({
+                    risk_per_trade_pct: Math.max(0.2, Math.min(10, Number(e.target.value) || 1.5)),
+                  })
+                }
+                className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
+              />
+            </div>
+            <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">最大同时持仓</div>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={acct.max_concurrent_positions}
+                onChange={(e) =>
+                  onUpdateConfig({
+                    max_concurrent_positions: Math.max(1, Math.min(10, Number(e.target.value) || 4)),
+                  })
+                }
+                className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
+              />
+            </div>
+            <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
+              <div className="text-[10px] text-slate-400">单日最大亏损%</div>
+              <input
+                type="number"
+                min={1}
+                max={30}
+                step={0.5}
+                value={acct.max_daily_loss_pct}
+                onChange={(e) =>
+                  onUpdateConfig({
+                    max_daily_loss_pct: Math.max(1, Math.min(30, Number(e.target.value) || 5)),
+                  })
+                }
+                className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
+              />
+            </div>
+          </div>
+
+          {/* Notification Linkage Strip */}
+          <div className="p-2.5 rounded-lg bg-[#090d14] border border-slate-800 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                <Bell className="w-3.5 h-3.5 text-cyan-400" />
+                提醒联动 (桌面弹窗 / 提示音 / Webhook)
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onUpdateConfig({ sound_enabled: !acct.sound_enabled })}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] border cursor-pointer ${
+                    acct.sound_enabled
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                      : 'bg-slate-900 text-slate-500 border-slate-700'
+                  }`}
+                >
+                  <Volume2 className="w-3 h-3" />
+                  <span>提示音</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={
+                    notifyPerm === 'granted'
+                      ? () =>
+                          onUpdateConfig({
+                            desktop_notify_enabled: !acct.desktop_notify_enabled,
+                          })
+                      : requestDesktopPermission
+                  }
+                  className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer ${
+                    acct.desktop_notify_enabled && notifyPerm === 'granted'
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                      : 'bg-slate-900 text-slate-300 border-slate-700'
+                  }`}
+                >
+                  {notifyPerm === 'granted'
+                    ? acct.desktop_notify_enabled
+                      ? '桌面弹窗开'
+                      : '桌面弹窗关'
+                    : '授权桌面弹窗'}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <input
+                type="url"
+                value={webhookUrlInput}
+                onChange={(e) => setWebhookUrlInput(e.target.value)}
+                placeholder="远程推送 Webhook (钉钉/飞书/Slack/Discord URL)"
+                className="flex-1 bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-200 placeholder:text-slate-600"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateConfig({
+                    webhook_url: webhookUrlInput.trim(),
+                    webhook_enabled: webhookUrlInput.trim().length > 0,
+                  })
+                }
+                className="px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer whitespace-nowrap"
+              >
+                保存
+              </button>
+              <button
+                type="button"
+                onClick={onSendTestAlert}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 hover:bg-cyan-500/25 cursor-pointer whitespace-nowrap"
+              >
+                <Send className="w-3 h-3" />
+                <span>测试提醒</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Auto Trade History Table */}
+      <div className="bg-[#0d121c] border border-slate-800/90 rounded-xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-800 bg-[#101624] flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+            自动成交历史表 (已落盘 SQLite · 共 {stats.total_trades} 笔)
+          </h3>
+          <span className="text-[11px] font-mono-num text-slate-400">
+            已实现净盈亏:{' '}
+            <strong
+              className={stats.realized_net_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}
+            >
+              {stats.realized_net_pnl >= 0 ? '+' : '-'}$
+              {Math.abs(stats.realized_net_pnl).toFixed(2)} USDT
+            </strong>
+          </span>
+        </div>
+
+        <div className="overflow-x-auto max-h-[380px]">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead className="sticky top-0 bg-[#0b1019] z-10">
+              <tr className="border-b border-slate-800 text-[11px] font-semibold text-slate-400 uppercase tracking-wider whitespace-nowrap">
+                <th className="py-2.5 px-4">币种 / 方向</th>
+                <th className="py-2.5 px-3">触发策略</th>
+                <th className="py-2.5 px-3">开仓 → 平仓时间 (UTC)</th>
+                <th className="py-2.5 px-3 text-right">开仓 → 平仓价</th>
+                <th className="py-2.5 px-3 text-right">手续费 / 滑点</th>
+                <th className="py-2.5 px-3 text-right">净盈亏 (USD / ROE)</th>
+                <th className="py-2.5 px-4">平仓原因</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/50 font-mono-num">
+              {trades.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-slate-500 font-sans">
+                    暂无已平仓或 1.5R 减仓成交记录。开启自动模拟交易后，系统将自动记录每笔成交与成本明细。
+                  </td>
+                </tr>
+              ) : (
+                trades.map((t) => (
+                  <tr key={t.id} className="hover:bg-slate-800/30">
+                    <td className="py-2.5 px-4 whitespace-nowrap">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-bold text-slate-100">{t.symbol}</span>
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                            t.side === 'LONG'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-rose-500/20 text-rose-300'
+                          }`}
+                        >
+                          {t.side === 'LONG' ? '多' : '空'} {t.leverage}×
+                        </span>
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 font-sans whitespace-nowrap">
+                      <div className="text-slate-200">
+                        {STRATEGY_CN[t.strategy] ?? t.strategy}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-[11px] text-slate-400 whitespace-nowrap">
+                      {fmtTime(t.opened_at)} → {fmtTime(t.closed_at)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-slate-200 whitespace-nowrap">
+                      ${formatPrice(t.entry_price)} → ${formatPrice(t.exit_price)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-slate-400 whitespace-nowrap">
+                      <div>-${t.fee.toFixed(2)}</div>
+                      <div className="text-[10px] text-slate-500">滑点 -${t.slippage.toFixed(2)}</div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      <div
+                        className={`font-bold ${
+                          t.net_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {t.net_pnl >= 0 ? '+' : '-'}${Math.abs(t.net_pnl).toFixed(2)}
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        {t.roe_pct >= 0 ? '+' : ''}
+                        {t.roe_pct.toFixed(2)}% ({t.r_multiple >= 0 ? '+' : ''}
+                        {t.r_multiple.toFixed(2)}R)
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-4 font-sans whitespace-nowrap">
+                      <span
+                        className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded border ${
+                          t.is_partial
+                            ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35'
+                            : t.close_reason.includes('强平') || t.close_reason.includes('止损')
+                              ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                              : t.close_reason.includes('止盈')
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                : 'bg-slate-800 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {t.close_reason}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Linked Alert & Push Audit Feed */}
+      <div className="bg-[#0d121c] border border-slate-800/90 rounded-xl p-4 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200 flex items-center gap-1.5">
+            <Bell className="w-3.5 h-3.5 text-cyan-400" />
+            自动交易与风控提醒审计流 (最近 {Math.min(15, alerts.length)} 条)
+          </h3>
+          <span className="text-[11px] text-slate-400">
+            每次自动开仓、减仓、平仓与熔断自动联动桌面通知、提示音与 Webhook
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 max-h-[210px] overflow-y-auto">
+          {alerts.length === 0 ? (
+            <div className="col-span-full text-xs text-slate-500 py-4 text-center">
+              暂无提醒记录
+            </div>
+          ) : (
+            alerts.slice(0, 15).map((al) => {
+              const icon =
+                al.severity === 'CRITICAL' ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                ) : al.severity === 'SUCCESS' ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                ) : (
+                  <Bell className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                );
+              return (
+                <div
+                  key={al.id}
+                  className="p-2.5 rounded-lg bg-[#090d14] border border-slate-800/90 space-y-1 text-[11px]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-200 truncate">
+                      {icon}
+                      <span className="truncate">{al.title}</span>
+                    </div>
+                    <span className="font-mono-num text-[10px] text-slate-500 shrink-0">
+                      {fmtTime(al.created_at).slice(6)}
+                    </span>
+                  </div>
+                  <p className="text-slate-400 leading-snug line-clamp-2">{al.message}</p>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

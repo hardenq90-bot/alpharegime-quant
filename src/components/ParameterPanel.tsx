@@ -1,0 +1,366 @@
+import React from 'react';
+import { RotateCcw, Shield, SlidersHorizontal, X } from 'lucide-react';
+import { DEFAULT_ENGINE_CONFIG } from '../engine/types.ts';
+import type { EngineConfig, MacroTimeframe, RangeTakeProfitMode } from '../engine/types.ts';
+
+interface ParameterPanelProps {
+  config: EngineConfig;
+  onChange: (next: EngineConfig) => void;
+  onClose?: () => void;
+}
+
+interface SliderFieldProps {
+  label: string;
+  hint?: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  display: string;
+  onChange: (val: number) => void;
+}
+
+const SliderField: React.FC<SliderFieldProps> = ({
+  label,
+  hint,
+  value,
+  min,
+  max,
+  step,
+  display,
+  onChange,
+}) => (
+  <div className="space-y-1.5">
+    <div className="flex items-center justify-between gap-2">
+      <div className="min-w-0">
+        <div className="text-xs font-medium text-slate-200">{label}</div>
+        {hint && <div className="text-[10px] text-slate-500 leading-tight">{hint}</div>}
+      </div>
+      <span className="text-xs font-mono-num font-semibold text-cyan-300 bg-cyan-500/10 border border-cyan-500/25 px-2 py-0.5 rounded shrink-0">
+        {display}
+      </span>
+    </div>
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      onChange={(e) => onChange(parseFloat(e.target.value))}
+      className="w-full h-1.5 bg-slate-800 rounded-lg cursor-pointer"
+    />
+  </div>
+);
+
+export const ParameterPanel: React.FC<ParameterPanelProps> = ({
+  config,
+  onChange,
+  onClose,
+}) => {
+  const update = <K extends keyof EngineConfig>(key: K, val: EngineConfig[K]) => {
+    const next = { ...config, [key]: val };
+    // Enforce ADX hysteresis invariant: adxRangeThreshold < adxTrendThreshold
+    if (key === 'adxTrendThreshold' && next.adxRangeThreshold >= (val as number)) {
+      next.adxRangeThreshold = Math.max(10, (val as number) - 2);
+    }
+    if (key === 'adxRangeThreshold' && (val as number) >= next.adxTrendThreshold) {
+      next.adxTrendThreshold = Math.min(45, (val as number) + 2);
+    }
+    onChange(next);
+  };
+
+  return (
+    <aside className="w-full xl:w-[340px] shrink-0 bg-[#0d121c] border border-slate-800/90 rounded-xl flex flex-col overflow-hidden">
+      {/* Header */}
+      <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between bg-[#101624]">
+        <div className="flex items-center gap-2">
+          <SlidersHorizontal className="w-4 h-4 text-cyan-400" />
+          <h2 className="text-xs font-bold tracking-wide text-slate-100 uppercase">
+            引擎参数微调面板
+          </h2>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => onChange({ ...DEFAULT_ENGINE_CONFIG })}
+            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] text-slate-400 hover:text-slate-100 hover:bg-slate-800 transition-colors cursor-pointer"
+            title="恢复默认规范参数"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>重置</span>
+          </button>
+          {onClose && (
+            <button
+              onClick={onClose}
+              className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
+              aria-label="关闭参数面板"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="p-4 space-y-5 overflow-y-auto max-h-[calc(100vh-120px)]">
+        {/* Section 1: Regime Detector Thresholds */}
+        <section className="space-y-3.5">
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-1.5">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-400">
+              1. 市场状态判定参数 (Regime Detector)
+            </span>
+          </div>
+
+          {/* Macro TF Toggle */}
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-200">大周期计算框架</span>
+            <div className="flex items-center bg-slate-900 p-0.5 rounded-md border border-slate-800">
+              {(['1H', '4H'] as MacroTimeframe[]).map((tf) => (
+                <button
+                  key={tf}
+                  onClick={() => update('macroTimeframe', tf)}
+                  className={`px-2.5 py-1 rounded text-xs font-mono-num font-semibold cursor-pointer ${
+                    config.macroTimeframe === tf
+                      ? 'bg-cyan-500/20 text-cyan-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <SliderField
+            label="单根 K 线振幅熔断倍数"
+            hint="P1 高危波动零延迟触发: Range > N × ATR(14)"
+            value={config.highVolBarAtrMult}
+            min={1.8}
+            max={5.0}
+            step={0.1}
+            display={`${config.highVolBarAtrMult.toFixed(1)}× ATR`}
+            onChange={(v) => update('highVolBarAtrMult', v)}
+          />
+
+          <SliderField
+            label="ATR(20) / ATR(60) 波动扩张熔断"
+            hint="P1 高危波动零延迟触发: 短长波动率比值"
+            value={config.highVolAtrRatio}
+            min={1.15}
+            max={2.4}
+            step={0.05}
+            display={`${config.highVolAtrRatio.toFixed(2)}×`}
+            onChange={(v) => update('highVolAtrRatio', v)}
+          />
+
+          <SliderField
+            label="资金费率绝对值阈值"
+            hint="P2 极端情绪: |Funding| > 阈值 且 RSI超买/超卖/背离"
+            value={config.fundingRateThreshold * 100}
+            min={0.01}
+            max={0.2}
+            step={0.005}
+            display={`${(config.fundingRateThreshold * 100).toFixed(3)}%`}
+            onChange={(v) => update('fundingRateThreshold', v / 100)}
+          />
+
+          <div className="grid grid-cols-2 gap-3 pt-0.5">
+            <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+              <div className="text-[10px] text-slate-400 mb-1">RSI 超买阈值</div>
+              <input
+                type="number"
+                min={60}
+                max={90}
+                value={config.rsiOverbought}
+                onChange={(e) => update('rsiOverbought', Math.max(60, Math.min(90, Number(e.target.value) || 75)))}
+                className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100"
+              />
+            </div>
+            <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+              <div className="text-[10px] text-slate-400 mb-1">RSI 超卖阈值</div>
+              <input
+                type="number"
+                min={10}
+                max={40}
+                value={config.rsiOversold}
+                onChange={(e) => update('rsiOversold', Math.max(10, Math.min(40, Number(e.target.value) || 25)))}
+                className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100"
+              />
+            </div>
+          </div>
+
+          <SliderField
+            label="ADX(14) 单边趋势切入阈值"
+            hint="P3 趋势入场门槛 (需配合 EMA20/60 排列)"
+            value={config.adxTrendThreshold}
+            min={18}
+            max={40}
+            step={1}
+            display={`ADX > ${config.adxTrendThreshold}`}
+            onChange={(v) => update('adxTrendThreshold', v)}
+          />
+
+          <SliderField
+            label="ADX(14) 震荡退回阈值 (滞回下界)"
+            hint="切入趋势后需 ADX < 此值才退回宽幅震荡"
+            value={config.adxRangeThreshold}
+            min={10}
+            max={30}
+            step={1}
+            display={`ADX < ${config.adxRangeThreshold}`}
+            onChange={(v) => update('adxRangeThreshold', v)}
+          />
+
+          <SliderField
+            label="趋势防抖确认 K 线数"
+            hint="连续 N 根大周期 K 线满足才切入单边趋势"
+            value={config.trendDebounceBars}
+            min={1}
+            max={5}
+            step={1}
+            display={`${config.trendDebounceBars} 根 ${config.macroTimeframe}`}
+            onChange={(v) => update('trendDebounceBars', Math.round(v))}
+          />
+        </section>
+
+        {/* Section 2: Strategy Execution Rules */}
+        <section className="space-y-3.5">
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-1.5">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+              2. 动态路由与风控执行参数
+            </span>
+          </div>
+
+          <SliderField
+            label="高危波动旧仓止损收紧"
+            hint="锁仓禁开新单，旧持仓移动止损收紧"
+            value={config.highVolTightenAtr}
+            min={0.5}
+            max={2.0}
+            step={0.1}
+            display={`${config.highVolTightenAtr.toFixed(1)}× ATR`}
+            onChange={(v) => update('highVolTightenAtr', v)}
+          />
+
+          <SliderField
+            label="极端情绪单笔仓位上限"
+            hint="极端费率反转策略自动降仓比例"
+            value={config.extremeSentimentSizeRatio * 100}
+            min={20}
+            max={100}
+            step={5}
+            display={`${(config.extremeSentimentSizeRatio * 100).toFixed(0)}%`}
+            onChange={(v) => update('extremeSentimentSizeRatio', v / 100)}
+          />
+
+          <SliderField
+            label="趋势突破放量倍数"
+            hint="15m 突破 K 线成交量 ≥ N 倍 20 均量"
+            value={config.breakoutVolumeMult}
+            min={1.2}
+            max={3.0}
+            step={0.1}
+            display={`${config.breakoutVolumeMult.toFixed(1)}× 均量`}
+            onChange={(v) => update('breakoutVolumeMult', v)}
+          />
+
+          <SliderField
+            label="趋势动态移动止盈倍数 (剩余60%)"
+            hint="1.5R 自动平 40% + 保本后开启 ATR 追踪"
+            value={config.breakoutTrailingAtr}
+            min={1.2}
+            max={3.5}
+            step={0.1}
+            display={`${config.breakoutTrailingAtr.toFixed(1)}× ATR`}
+            onChange={(v) => update('breakoutTrailingAtr', v)}
+          />
+
+          {/* Range Fixed Take Profit Target Mode */}
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-slate-200">宽幅震荡固定止盈目标</div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {(
+                [
+                  { id: 'MID_BAND', label: '布林带中轨' },
+                  { id: 'OPPOSITE_BAND', label: '布林带对侧轨' },
+                ] as Array<{ id: RangeTakeProfitMode; label: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  onClick={() => update('rangeTakeProfitMode', opt.id)}
+                  className={`py-1.5 px-2 rounded-md text-xs font-medium border cursor-pointer transition-colors ${
+                    config.rangeTakeProfitMode === opt.id
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                      : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* Section 3: Backtest Fees, Slippage & Funding */}
+        <section className="space-y-3">
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-1.5">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
+              3. 回测成本模型 (费率/滑点/资金费)
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+              <div className="text-[10px] text-slate-400 mb-1">Taker 手续费 (%)</div>
+              <input
+                type="number"
+                step={0.01}
+                min={0}
+                max={0.2}
+                value={Number((config.takerFeeRate * 100).toFixed(3))}
+                onChange={(e) =>
+                  update('takerFeeRate', Math.max(0, (parseFloat(e.target.value) || 0) / 100))
+                }
+                className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100"
+              />
+            </div>
+            <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+              <div className="text-[10px] text-slate-400 mb-1">双边滑点 (%)</div>
+              <input
+                type="number"
+                step={0.01}
+                min={0}
+                max={0.2}
+                value={Number((config.slippageRate * 100).toFixed(3))}
+                onChange={(e) =>
+                  update('slippageRate', Math.max(0, (parseFloat(e.target.value) || 0) / 100))
+                }
+                className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100"
+              />
+            </div>
+          </div>
+
+          <label className="flex items-center justify-between p-2.5 rounded-lg bg-slate-900/70 border border-slate-800 cursor-pointer">
+            <div>
+              <div className="text-xs font-medium text-slate-200">计入 8H 永续资金费率结算</div>
+              <div className="text-[10px] text-slate-500">按多空方向实时收取或扣除持仓资金费</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.includeFundingCost}
+              onChange={(e) => update('includeFundingCost', e.target.checked)}
+              className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
+            />
+          </label>
+
+          <div className="p-2.5 rounded-lg bg-emerald-500/8 border border-emerald-500/20 flex items-start gap-2">
+            <Shield className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            <p className="text-[11px] text-slate-300 leading-relaxed">
+              <strong className="text-emerald-300">旧仓位保护已硬编码锁定：</strong>
+              行情状态切换仅路由新开仓信号，永不市价强平存量持仓（仅高危波动收紧止损至{' '}
+              {config.highVolTightenAtr.toFixed(1)}×ATR）。
+            </p>
+          </div>
+        </section>
+      </div>
+    </aside>
+  );
+};
