@@ -5,10 +5,7 @@ import {
   getSignalGroupSize,
 } from './indicators.ts';
 import { evaluateRegimeSeries } from './regimeDetector.ts';
-import {
-  evaluateBreakoutMomentumSignal,
-  evaluateExtremeFundingReversalSignal,
-} from './strategies.ts';
+import { evaluateBreakoutMomentumSignal } from './strategies.ts';
 import { DEFAULT_ENGINE_CONFIG } from './types.ts';
 import type {
   Candle,
@@ -168,21 +165,21 @@ export function createDefaultPaperDoc(
 export function formatPaperStrategyLabel(strategy?: string): string {
   switch (strategy) {
     case 'BREAKOUT_MOMENTUM':
-      return '放量突破动量 (EMA20/50)';
+      return '放量突破动量';
     case 'EXTREME_FUNDING_REVERSAL':
-      return '极端费率反转 (可选50%仓)';
+      return '极端费率反转 (已关闭)';
     case 'RISK_LOCKDOWN':
-      return '高危波动风控熔断';
+      return '账户风控保护';
     case 'STOP_LOSS_COOLDOWN':
       return '止损冷却期防打损';
     case 'CASH_FLAT':
-      return '震荡空仓观望';
+      return '观望';
     case 'BOLLINGER_RSI_MEAN_REVERSION':
       return '布林带+RSI回归 (历史)';
     case 'SYSTEM_CONTROL':
       return '系统控制';
     default:
-      return strategy ? strategy : '动态风控趋势路由';
+      return strategy ? strategy : '放量突破动量';
   }
 }
 
@@ -412,24 +409,7 @@ export function openPaperPosition(
     return { doc, position: null, error: msg };
   }
 
-  // 3. High volatility lockdown
-  if (params.entryRegime === 'HIGH_VOLATILITY') {
-    const msg = `${params.symbol} 处于高危波动状态，全局锁仓禁止开新单（已拦截 ${stratLabel} 信号）`;
-    pushAlert(
-      doc,
-      'RISK_ENTRY_BLOCKED',
-      'WARNING',
-      params.symbol,
-      `开仓风控拦截：${params.symbol} (高危熔断)`,
-      msg,
-      ts,
-      'RISK_LOCKDOWN'
-    );
-    doc.updated_at = ts;
-    return { doc, position: null, error: msg };
-  }
-
-  // 4. Daily max loss guard
+  // 3. Daily max loss guard (High-Vol entry lockdown removed so breakout acceleration is never blocked)
   const acct = recomputeAccountDerived(doc);
   if (acct.daily_loss_locked || acct.daily_pnl_pct <= -acct.max_daily_loss_pct) {
     if (!acct.daily_loss_locked) {
@@ -480,10 +460,10 @@ export function openPaperPosition(
   const targetNotional = riskUsd / Math.max(stopDistPct, 0.004);
   const riskBasedMargin = targetNotional / leverage;
 
-  // Hard single-order isolated margin cap: <= 20% normal, <= 10% for EXTREME_SENTIMENT
+  // Hard single-order isolated margin cap: <= 20% normal (<= 10% only if extreme-reversal strategy)
   const configuredCap = Math.min(20.0, acct.max_position_margin_pct || 20.0);
   const effectiveCap =
-    params.entryRegime === 'EXTREME_SENTIMENT'
+    params.originStrategy === 'EXTREME_FUNDING_REVERSAL'
       ? Math.min(10.0, configuredCap * 0.5)
       : configuredCap * Math.min(1.0, sizeMultiplier);
   const maxMarginByCap = acct.total_equity * (effectiveCap / 100);
@@ -809,41 +789,11 @@ export function runLocalPaperScanCycle(
 
     if (!autoEnabled) continue;
 
-    // Old position protection across regime switch
+    // Old position protection across regime switch (High-Vol 1.0xATR stop tightening disabled so breakouts can run)
     if (pos.last_observed_regime !== curRegime) {
       pos.regime_switch_protected_count += 1;
       pos.last_observed_regime = curRegime;
       mutated = true;
-    }
-
-    // High volatility: tighten trailing stop to 1.0x ATR without market liquidation
-    if (curRegime === 'HIGH_VOLATILITY') {
-      const tightMult = cfg.highVolTightenAtr;
-      const dist = tightMult * atr15m;
-      const tightStop =
-        pos.side === 'LONG'
-          ? Math.max(pos.current_stop_loss, pos.highest_price - dist)
-          : Math.min(pos.current_stop_loss, pos.lowest_price + dist);
-
-      const firstTight = !pos.tightened_by_high_vol;
-      pos.trailing_atr_mult = tightMult;
-      if (firstTight || Math.abs(tightStop - pos.current_stop_loss) > 1e-8) {
-        pos.tightened_by_high_vol = true;
-        pos.current_stop_loss = tightStop;
-        mutated = true;
-        if (firstTight) {
-          pushAlert(
-            doc,
-            'RISK_HIGH_VOL_TIGHTEN',
-            'WARNING',
-            pos.symbol,
-            `高危波动熔断：${pos.symbol} 止损收紧至 ${tightMult.toFixed(1)}×ATR`,
-            `原持仓策略: ${formatPaperStrategyLabel(pos.origin_strategy)} | 旧持仓不强平，移动止损自动收紧至 ${tightStop.toFixed(4)}，同时全局锁定新开仓。`,
-            ts,
-            'RISK_LOCKDOWN'
-          );
-        }
-      }
     }
 
     // Check Simulated Liquidation FIRST
@@ -936,9 +886,7 @@ export function runLocalPaperScanCycle(
             updatedPos.side === 'LONG'
               ? Math.max(updatedPos.current_stop_loss, updatedPos.entry_price)
               : Math.min(updatedPos.current_stop_loss, updatedPos.entry_price);
-          updatedPos.trailing_atr_mult = updatedPos.tightened_by_high_vol
-            ? cfg.highVolTightenAtr
-            : cfg.breakoutTrailingAtr;
+          updatedPos.trailing_atr_mult = cfg.breakoutTrailingAtr;
           updatedPos.updated_at = ts;
         }
         partialClosed++;
@@ -991,10 +939,10 @@ export function runLocalPaperScanCycle(
     }
   }
 
-  // Step 2: Auto-Entry scan across symbols when enabled
-  // Rule: HIGH_VOLATILITY locked; Stop-Loss Cooldown enforced; RANGING stays CASH/FLAT unless
-  //       zero-lag Volume Breakout Momentum fires aligned with macro EMA20/EMA50;
-  //       Bollinger+RSI removed; Extreme Funding Reversal optional (default OFF).
+  // Step 2: Pure Volume Breakout Momentum 24/7 Auto-Entry across all symbols
+  // - Always executes Breakout Momentum (15m default; 1.5R close 40% + BE + 2.0xATR trailing)
+  // - High-Volatility entry lockdown & 1.0xATR stop tightening are REMOVED (never chokes breakout surges)
+  // - Bollinger+RSI Mean Reversion & Extreme Funding Reversal remain strictly OFF
   const sigBarMs = getSignalBarDurationMs(cfg.signalTimeframe);
   if (autoEnabled) {
     for (const [sym, regSnap] of regimeMap.entries()) {
@@ -1004,57 +952,17 @@ export function runLocalPaperScanCycle(
       const feed = feedMap.get(sym);
       if (!microEntry || !feed) continue;
 
-      // Priority 1: HIGH_VOLATILITY zero-delay lockdown (audit if a candidate signal was intercepted)
-      if (regSnap.regime === 'HIGH_VOLATILITY' || regSnap.entryLocked) {
-        const blockedByHv = evaluateBreakoutMomentumSignal(
-          microEntry.cur,
-          microEntry.prev,
-          regSnap.indicators,
-          'NONE',
-          cfg
-        );
-        if (blockedByHv) {
-          highVolBlocked++;
-          if (!hasRecentAlert(doc, 'RISK_HIGH_VOL_BLOCKED', sym, ts, sigBarMs)) {
-            pushAlert(
-              doc,
-              'RISK_HIGH_VOL_BLOCKED',
-              'WARNING',
-              sym,
-              `高危波动锁仓拦截：${sym} ${blockedByHv.side === 'LONG' ? '做多' : '做空'}`,
-              `触发策略: 高危波动风控熔断 | 已拦截 ${formatPaperStrategyLabel(blockedByHv.strategy)} 信号（${regSnap.triggerReason}）`,
-              ts,
-              'RISK_LOCKDOWN'
-            );
-            mutated = true;
-          }
-        }
-        continue;
-      }
-
-      // Compute candidate signal: optional Extreme Reversal (if toggled ON) else zero-lag Breakout Momentum
-      let sig: SignalCandidate | null = null;
-      if (regSnap.regime === 'EXTREME_SENTIMENT' && cfg.enableExtremeReversal) {
-        sig = evaluateExtremeFundingReversalSignal(
-          microEntry.cur,
-          microEntry.prev,
-          regSnap,
-          cfg,
-          false
-        );
-      } else {
-        sig = evaluateBreakoutMomentumSignal(
-          microEntry.cur,
-          microEntry.prev,
-          regSnap.indicators,
-          regSnap.trendDirection,
-          cfg
-        );
-      }
+      const sig: SignalCandidate | null = evaluateBreakoutMomentumSignal(
+        microEntry.cur,
+        microEntry.prev,
+        regSnap.indicators,
+        'NONE',
+        cfg
+      );
 
       if (!sig) continue;
 
-      // Single-symbol Stop-Loss Cooldown guard (default 3 signal bars)
+      // Single-symbol Stop-Loss Cooldown guard (configurable; default 3 signal bars)
       const cooldownUntil = doc.symbol_cooldown_until?.[sym] ?? 0;
       if (cooldownUntil > ts) {
         cooldownBlocked++;
@@ -1066,7 +974,7 @@ export function runLocalPaperScanCycle(
             'WARNING',
             sym,
             `止损冷却拦截：${sym} 剩余约 ${remMin} 分钟`,
-            `触发策略: 止损冷却期防打损 | 已拦截 ${formatPaperStrategyLabel(sig.strategy)} ${sig.side === 'LONG' ? '做多' : '做空'} 信号（止损后冷却 ${cfg.stopLossCooldownBars ?? 3} 根 ${cfg.signalTimeframe || '15m'} K线，防假突破反复打损）`,
+            `触发策略: 止损冷却期防打损 | 已拦截 ${formatPaperStrategyLabel(sig.strategy)} ${sig.side === 'LONG' ? '做多' : '做空'} 信号（止损后冷却 ${cfg.stopLossCooldownBars ?? 3} 根 ${cfg.signalTimeframe || '15m'} K线）`,
             ts,
             'STOP_LOSS_COOLDOWN'
           );
@@ -1105,10 +1013,7 @@ export function runLocalPaperScanCycle(
   recomputeAccountDerived(doc);
   appendEquitySnapshot(doc, mutated, ts);
   const tfLabel = cfg.signalTimeframe || '15m';
-  const guardTags: string[] = [];
-  if (highVolBlocked > 0) guardTags.push(`高危拦截 ${highVolBlocked}`);
-  if (cooldownBlocked > 0) guardTags.push(`冷却拦截 ${cooldownBlocked}`);
-  doc.last_scan_summary = `动态风控趋势路由(${tfLabel}·震荡空仓) | 扫描 ${regimeMap.size} 标的 | 新开 ${opened} | 1.5R减仓 ${partialClosed} | 平仓 ${closed}${guardTags.length > 0 ? ` | ${guardTags.join(' · ')}` : ''}`;
+  doc.last_scan_summary = `纯放量突破动量(${tfLabel}) | 扫描 ${regimeMap.size} 标的 | 新开 ${opened} | 1.5R减仓 ${partialClosed} | 平仓 ${closed}${cooldownBlocked > 0 ? ` | 冷却拦截 ${cooldownBlocked}` : ''}`;
   if (mutated) {
     doc.updated_at = ts;
   }

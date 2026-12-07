@@ -109,7 +109,7 @@ function evaluateSymbolLiveState(
         position,
         equity: eq,
         config,
-        mode: 'DYNAMIC_ROUTER',
+        mode: 'SINGLE_BREAKOUT',
         tradeSeq: seq,
         cooldownBarsRemaining: cooldownRemaining,
       });
@@ -942,7 +942,7 @@ export default function App() {
               position,
               equity: eq,
               config: curCfg,
-              mode: 'DYNAMIC_ROUTER',
+              mode: 'SINGLE_BREAKOUT',
               tradeSeq: closedTrades.length + 100 + k,
             });
             position = step.position;
@@ -1015,6 +1015,7 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         macroTimeframe={config.macroTimeframe}
+        signalTimeframe={config.signalTimeframe || '15m'}
         onChangeTimeframe={(tf) => handleConfigChange({ ...config, macroTimeframe: tf })}
         dataSource={dataSource}
         onChangeDataSource={handleChangeDataSource}
@@ -1112,6 +1113,7 @@ export default function App() {
                 backendError={null}
                 busyAction={paperBusy}
                 isCloudLoaded={isCloudLoaded}
+                signalTimeframe={config.signalTimeframe || '15m'}
                 cloudSyncStatus={cloudSyncStatus}
                 onSyncNow={() => void pullCloudReadOnly()}
                 onToggleAuto={handleToggleAutoPaper}

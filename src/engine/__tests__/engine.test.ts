@@ -1030,10 +1030,11 @@ test('Upgraded Strategy Router: Ranging CASH/FLAT, Zero-Lag EMA20/50 Breakout, 3
   assert.equal(res1h.signalTimeframe, '1h');
   assert.ok(res30m.signalBarsCount < res15m.signalBarsCount, '30m should aggregate ~half as many signal bars as 15m');
   assert.ok(res1h.signalBarsCount < res30m.signalBarsCount, '1h should aggregate ~half as many signal bars as 30m');
-  assert.equal(res15m.results.DYNAMIC_ROUTER.label, '动态风控趋势路由（震荡空仓版）');
+  assert.equal(res15m.results.SINGLE_BREAKOUT.label, '纯放量突破动量（当前主策略）');
 
-  // 5. Verify Cloud Runner / Paper Scanner (runLocalPaperScanCycle) parity:
-  //    - Zero-lag breakout entry records strategy & strategy_label in Audit Feed alerts
+  // 5. Verify Cloud Runner / Paper Scanner (runLocalPaperScanCycle) runs PURE Volume Breakout Momentum 24/7:
+  //    - Opens breakout even during HIGH_VOLATILITY (no High-Vol lockdown) & never tightens SL to 1.0xATR
+  //    - Audit alerts clearly record strategy_label === '放量突破动量'
   //    - Stop-loss triggers 3-bar symbol_cooldown_until & emits RISK_COOLDOWN_BLOCKED audit alert
   const baseTs = Date.UTC(2026, 11, 3, 0, 0, 0);
   const flatCandles: Candle[] = [];
@@ -1050,7 +1051,6 @@ test('Upgraded Strategy Router: Ranging CASH/FLAT, Zero-Lag EMA20/50 Breakout, 3
       openInterest: 1e9,
     });
   }
-  // Append a strong volume breakout bar (close 103 > prevHigh ~100.4, volume 1800 = 3.6x avg)
   const breakoutCandle: Candle = {
     timestamp: baseTs + 80 * 15 * 60 * 1000,
     open: 100.2,
@@ -1063,8 +1063,17 @@ test('Upgraded Strategy Router: Ranging CASH/FLAT, Zero-Lag EMA20/50 Breakout, 3
   };
   const breakoutFeedCandles = [...flatCandles, breakoutCandle];
 
+  // Even under HIGH_VOLATILITY, Pure Breakout Momentum must NOT block the breakout surge!
+  const hvBreakoutSnap = evaluateRegimeBar(
+    'BTCUSDT',
+    '1H',
+    makeMacroIndicator({ barRangeAtrMult: 3.6, ema20: 104, ema50: 101, ema60: 100 }),
+    createInitialRegimeState(),
+    cfg
+  );
+  assert.equal(hvBreakoutSnap.regime, 'HIGH_VOLATILITY');
+
   const paperDoc0 = createDefaultPaperDoc(10000, cfg, 'cloud-test', baseTs);
-  // Active RANGING regime with macro EMA20 > EMA50 -> zero-lag breakout should open directly!
   const scanOpen = runLocalPaperScanCycle(
     paperDoc0,
     [
@@ -1072,20 +1081,40 @@ test('Upgraded Strategy Router: Ranging CASH/FLAT, Zero-Lag EMA20/50 Breakout, 3
         symbol: 'BTCUSDT',
         markPrice: 103.0,
         candles15m: breakoutFeedCandles,
-        activeRegime: rangingSnap,
+        activeRegime: hvBreakoutSnap,
       },
     ],
     cfg,
     breakoutCandle.timestamp
   );
-  assert.equal(scanOpen.opened, 1, 'Cloud paper scanner must open zero-lag breakout under RANGING when EMA20 > EMA50');
+  assert.equal(scanOpen.opened, 1, 'Pure Breakout paper scanner must open during HIGH_VOLATILITY without lockdown');
+  assert.equal(scanOpen.highVolBlocked, 0);
+  assert.equal(scanOpen.doc.positions[0].tightened_by_high_vol, false, 'Must NOT tighten SL to 1.0xATR under High-Vol');
   const openAlert = scanOpen.doc.alerts.find((a) => a.event_type === 'AUTO_OPEN');
   assert.ok(openAlert, 'Auto-open must emit audit alert');
   assert.equal(openAlert.strategy, 'BREAKOUT_MOMENTUM');
-  assert.ok((openAlert.strategy_label ?? '').includes('放量突破动量'));
+  assert.equal(openAlert.strategy_label, '放量突破动量');
+
+  // Next scan while still in HIGH_VOLATILITY must NOT tighten existing position stop-loss to 1.0xATR!
+  const origStop = scanOpen.doc.positions[0].current_stop_loss;
+  const scanHoldHv = runLocalPaperScanCycle(
+    scanOpen.doc,
+    [
+      {
+        symbol: 'BTCUSDT',
+        markPrice: 103.2,
+        candles15m: breakoutFeedCandles,
+        activeRegime: hvBreakoutSnap,
+      },
+    ],
+    cfg,
+    breakoutCandle.timestamp + 5 * 60 * 1000
+  );
+  assert.equal(scanHoldHv.doc.positions[0].tightened_by_high_vol, false);
+  assert.equal(scanHoldHv.doc.positions[0].current_stop_loss, origStop);
 
   // Trigger initial stop-loss -> sets 3-bar cooldown (45m on 15m) & emits strategy-labeled close alert
-  const posSl = scanOpen.doc.positions[0].current_stop_loss;
+  const posSl = scanHoldHv.doc.positions[0].current_stop_loss;
   const slTs = breakoutCandle.timestamp + 15 * 60 * 1000;
   const slFeedCandles = [
     ...breakoutFeedCandles,
@@ -1101,7 +1130,7 @@ test('Upgraded Strategy Router: Ranging CASH/FLAT, Zero-Lag EMA20/50 Breakout, 3
     },
   ];
   const scanStop = runLocalPaperScanCycle(
-    scanOpen.doc,
+    scanHoldHv.doc,
     [
       {
         symbol: 'BTCUSDT',
@@ -1120,6 +1149,7 @@ test('Upgraded Strategy Router: Ranging CASH/FLAT, Zero-Lag EMA20/50 Breakout, 3
   );
   const closeAlert = scanStop.doc.alerts.find((a) => a.event_type === 'AUTO_CLOSE');
   assert.equal(closeAlert?.strategy, 'BREAKOUT_MOMENTUM');
+  assert.equal(closeAlert?.strategy_label, '放量突破动量');
 
   // Re-test breakout 1 bar later (still inside 3-bar cooldown) -> MUST be blocked with audit alert!
   const retryTs = slTs + 15 * 60 * 1000;

@@ -23,7 +23,7 @@ import type {
   PaperStateResponse,
 } from '../services/paperApi.ts';
 import type { CloudSyncStatus } from '../services/paperCloudSync.ts';
-import type { MarketRegime } from '../engine/types.ts';
+import type { MarketRegime, SignalTimeframe } from '../engine/types.ts';
 import { formatPrice, RegimeBadge } from './RegimeBadge.tsx';
 
 interface PaperTradingViewProps {
@@ -31,6 +31,7 @@ interface PaperTradingViewProps {
   backendError: string | null;
   busyAction: string | null;
   isCloudLoaded: boolean;
+  signalTimeframe: SignalTimeframe;
   cloudSyncStatus: CloudSyncStatus;
   onSyncNow: () => void;
   onToggleAuto: (enabled: boolean) => void;
@@ -43,11 +44,11 @@ interface PaperTradingViewProps {
 }
 
 const STRATEGY_CN: Record<string, string> = {
-  BREAKOUT_MOMENTUM: '放量突破动量 (EMA20/50)',
-  CASH_FLAT: '震荡空仓观望',
+  BREAKOUT_MOMENTUM: '放量突破动量',
+  CASH_FLAT: '观望',
   BOLLINGER_RSI_MEAN_REVERSION: '布林带+RSI回归 (历史)',
-  EXTREME_FUNDING_REVERSAL: '极端费率反转 (可选50%仓)',
-  RISK_LOCKDOWN: '高危波动风控熔断',
+  EXTREME_FUNDING_REVERSAL: '极端费率反转 (已关闭)',
+  RISK_LOCKDOWN: '账户风控保护',
   STOP_LOSS_COOLDOWN: '止损冷却期防打损',
   SYSTEM_CONTROL: '系统控制',
 };
@@ -99,7 +100,7 @@ function resolveAlertStrategyBadge(
   const label =
     al.strategy_label ??
     STRATEGY_CN[code] ??
-    (code === 'DYNAMIC_ROUTER' ? '动态风控趋势路由' : code);
+    (code === 'DYNAMIC_ROUTER' ? '放量突破动量' : code);
 
   if (code === 'BREAKOUT_MOMENTUM') {
     return {
@@ -140,6 +141,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
   backendError,
   busyAction,
   isCloudLoaded,
+  signalTimeframe,
   cloudSyncStatus,
   onSyncNow,
   onToggleAuto,
@@ -317,8 +319,14 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-bold text-slate-100">
-                  全自动模拟盘交易引擎 (前端只读拉取 · 24H 云端托管 · 防覆盖保护)
+                  全自动模拟盘引擎 · 纯放量突破动量（{signalTimeframe}）
                 </h2>
+                <span
+                  className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/40"
+                  title="全天候执行放量突破动量：1.5R平40%保本 + 2.0×ATR追踪；高危1.0×ATR收紧、高危锁仓、布林带回归与极端反转均已关闭"
+                >
+                  主引擎：纯放量突破动量（{signalTimeframe}）
+                </span>
                 <span
                   className={`text-[11px] font-mono-num px-2 py-0.5 rounded border ${
                     acct.auto_enabled
@@ -571,7 +579,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
               {positions.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-8 text-center text-slate-500 font-sans">
-                    当前无模拟持仓。{acct.auto_enabled ? '后台托管循环正持续扫描 Binance 实盘 15m 信号，触发条件且通过风控检查后将自动开仓。' : '请点击顶部「开启自动模拟交易」启动后台托管循环。'}
+                    当前无模拟持仓。{acct.auto_enabled ? `云端托管正全天候执行「纯放量突破动量（${signalTimeframe}）」策略（1.5R平40%+移损保本+2.0×ATR追踪，无高危锁仓/收紧）。` : '请点击顶部「开启自动模拟交易」启动云端托管。'}
                   </td>
                 </tr>
               ) : (

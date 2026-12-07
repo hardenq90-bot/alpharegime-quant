@@ -23,10 +23,10 @@ import { processRouterBar } from './strategyRouter.ts';
 import type { RouterStepCounters } from './strategyRouter.ts';
 
 const MODE_LABELS: Record<BacktestMode, string> = {
-  DYNAMIC_ROUTER: '动态风控趋势路由（震荡空仓版）',
-  SINGLE_BREAKOUT: '纯放量突破动量（基准对照）',
-  SINGLE_BOLLINGER_RSI: '已剥离参考：纯布林带+RSI回归',
-  SINGLE_FUNDING_REVERSAL: '可选辅策略：纯极端费率反转',
+  SINGLE_BREAKOUT: '纯放量突破动量（当前主策略）',
+  DYNAMIC_ROUTER: '对照组：含高危锁仓/1.0×ATR收紧路由',
+  SINGLE_BOLLINGER_RSI: '已关闭参考：纯布林带+RSI回归',
+  SINGLE_FUNDING_REVERSAL: '已关闭参考：纯极端费率反转',
 };
 
 /**

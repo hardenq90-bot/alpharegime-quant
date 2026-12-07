@@ -101,7 +101,7 @@ class TestPaperTradingEngine(unittest.TestCase):
         self.assertIsNone(pos_dup)
         self.assertIn("已有持仓", err_dup or "")
 
-        # High volatility blocked
+        # High volatility no longer blocks Pure Breakout Momentum entries!
         pos_hv, err_hv = self.engine.open_position(
             symbol="ETHUSDT",
             side="LONG",
@@ -111,8 +111,8 @@ class TestPaperTradingEngine(unittest.TestCase):
             origin_strategy="BREAKOUT_MOMENTUM",
             entry_regime="HIGH_VOLATILITY",
         )
-        self.assertIsNone(pos_hv)
-        self.assertIn("高危波动", err_hv or "")
+        self.assertIsNone(err_hv)
+        self.assertIsNotNone(pos_hv)
 
     def test_auto_1_5r_partial_close_breakeven_and_atr_trailing_exit(self) -> None:
         self.db.update_account(auto_enabled=True, leverage=5)

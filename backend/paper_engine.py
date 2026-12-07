@@ -15,11 +15,11 @@ from indicators_regime import (
 )
 
 STRATEGY_LABELS = {
-    "BREAKOUT_MOMENTUM": "放量突破动量 (EMA20/50)",
-    "EXTREME_FUNDING_REVERSAL": "极端费率反转 (可选50%仓)",
-    "RISK_LOCKDOWN": "高危波动风控熔断",
+    "BREAKOUT_MOMENTUM": "放量突破动量",
+    "EXTREME_FUNDING_REVERSAL": "极端费率反转 (已关闭)",
+    "RISK_LOCKDOWN": "账户风控保护",
     "STOP_LOSS_COOLDOWN": "止损冷却期防打损",
-    "CASH_FLAT": "震荡空仓观望",
+    "CASH_FLAT": "观望",
 }
 from notifier import AlertNotifier
 
@@ -218,20 +218,7 @@ class PaperTradingEngine:
             )
             return None, msg
 
-        # Pre-check 3: High volatility block
-        if entry_regime == "HIGH_VOLATILITY":
-            msg = f"{symbol} 处于高危波动状态，全局锁仓禁止开新单"
-            self.notifier.emit(
-                event_type="RISK_ENTRY_BLOCKED",
-                severity="WARNING",
-                symbol=symbol,
-                title=f"开仓风控拦截：{symbol} (高危熔断)",
-                message=msg,
-                schedule_webhook=False,
-            )
-            return None, msg
-
-        # Pre-check 4: Daily max loss guard
+        # Pre-check 3: Daily max loss guard (High-Vol entry lockdown removed so breakout surges are never blocked)
         summary = self.compute_account_summary()
         total_equity = summary["account"]["total_equity"]
         daily_pnl_pct = summary["account"]["daily_pnl_pct"]
@@ -576,33 +563,10 @@ class PaperTradingEngine:
                 self.db.upsert_position(pos)
                 continue
 
-            # 2A. Old Position Protection: record regime transition, NEVER force close!
+            # 2A. Old Position Protection: record regime transition (High-Vol 1.0xATR stop tightening removed)
             if pos["last_observed_regime"] != cur_regime:
                 pos["regime_switch_protected_count"] = int(pos["regime_switch_protected_count"]) + 1
                 pos["last_observed_regime"] = cur_regime
-
-            # 2B. High Volatility safety: tighten stop to 1.0x ATR without market liquidation
-            if cur_regime == "HIGH_VOLATILITY":
-                tight_mult = float(cfg.get("highVolTightenAtr", 1.0))
-                dist = tight_mult * atr15m
-                if pos["side"] == "LONG":
-                    tight_stop = max(float(pos["current_stop_loss"]), float(pos["highest_price"]) - dist)
-                else:
-                    tight_stop = min(float(pos["current_stop_loss"]), float(pos["lowest_price"]) + dist)
-
-                first_tight = not bool(pos["tightened_by_high_vol"])
-                pos["trailing_atr_mult"] = tight_mult
-                if first_tight or abs(tight_stop - float(pos["current_stop_loss"])) > 1e-8:
-                    pos["tightened_by_high_vol"] = True
-                    pos["current_stop_loss"] = tight_stop
-                    if first_tight:
-                        self.notifier.emit(
-                            event_type="RISK_HIGH_VOL_TIGHTEN",
-                            severity="WARNING",
-                            symbol=sym,
-                            title=f"高危波动熔断：{sym} 止损收紧至 {tight_mult:.1f}×ATR",
-                            message=f"旧持仓不强平，移动止损已自动收紧至 {tight_stop:.4f}，同时全局锁定新开仓。",
-                        )
 
             self.db.upsert_position(pos)
 
@@ -730,11 +694,9 @@ class PaperTradingEngine:
                         pos["current_stop_loss"] = cand
                         self.db.upsert_position(pos)
 
-        # Step 3: Auto-Entry Scanning when Auto Paper Trading is ENABLED
+        # Step 3: Pure Volume Breakout Momentum Auto-Entry (High-Vol lockdown removed)
         if auto_enabled:
             for sym, reg in regimes.items():
-                if reg["entry_locked"]:
-                    continue
                 if self.symbol_cooldown_until.get(sym, 0) > ts:
                     continue
                 micro, prev_micro = micros.get(sym, ({}, None))

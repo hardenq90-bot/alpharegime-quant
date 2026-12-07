@@ -488,64 +488,17 @@ def evaluate_routed_15m_signal(
     cfg: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
     """
-    Evaluates the upgraded Dynamic Risk-Controlled Trend Router (Ranging CASH/FLAT):
-      - HIGH_VOLATILITY: strictly locked (no new entries).
-      - RANGING: Bollinger+RSI stripped; stays CASH/FLAT unless zero-lag Breakout fires.
-      - EXTREME_SENTIMENT: optional reversal (OFF by default); when OFF, follows core Breakout.
-      - Core Engine: Volume Breakout Momentum with zero-lag macro EMA20 vs EMA50 filter.
+    Pure Volume Breakout Momentum (24/7 primary strategy):
+      - Executes Volume Breakout Momentum aligned with macro EMA20 vs EMA50 across all regimes.
+      - High-Volatility entry lockdown, Bollinger+RSI, and Extreme Funding Reversal are OFF.
     """
     if not micro or not prev_micro or micro.get("atr14", 0) <= 0:
-        return None
-
-    regime = regime_snap["regime"]
-    if regime == "HIGH_VOLATILITY":
         return None
 
     close = micro["close"]
     atr14 = micro["atr14"]
     macro = regime_snap["indicators"]
-    enable_extreme_rev = bool(cfg.get("enableExtremeReversal", False))
 
-    if regime == "EXTREME_SENTIMENT" and enable_extreme_rev:
-        bias = regime_snap["sentiment_bias"]
-        tight_dist = max(atr14 * float(cfg.get("extremeReversalTightStopAtr", 1.1)), close * 0.003)
-        size_cap = float(cfg.get("extremeSentimentSizeRatio", 0.5))
-
-        if bias == "OVERHEATED_LONG":
-            reject = (close < micro["open"] and (close < micro["ema9"] or micro["rsi14"] < prev_micro["rsi14"])) or (
-                prev_micro["rsi14"] >= 68 and micro["rsi14"] < prev_micro["rsi14"] - 1.5
-            )
-            if reject:
-                cands = [p for p in [macro["ema20"], micro["ema60"], micro["bb_middle"]] if p < close - tight_dist * 1.25]
-                target = min(cands) if cands else close - tight_dist * 2.1
-                return {
-                    "side": "SHORT",
-                    "strategy": "EXTREME_FUNDING_REVERSAL",
-                    "entry_price": close,
-                    "stop_loss": max(micro["high"], prev_micro["high"]) + tight_dist * 0.65,
-                    "take_profit": target,
-                    "size_multiplier": size_cap,
-                    "reason": "极端正费率过热，50%轻仓紧止损做空回归均线",
-                }
-        elif bias == "PANIC_SHORT":
-            bounce = (close > micro["open"] and (close > micro["ema9"] or micro["rsi14"] > prev_micro["rsi14"])) or (
-                prev_micro["rsi14"] <= 32 and micro["rsi14"] > prev_micro["rsi14"] + 1.5
-            )
-            if bounce:
-                cands = [p for p in [macro["ema20"], micro["ema60"], micro["bb_middle"]] if p > close + tight_dist * 1.25]
-                target = max(cands) if cands else close + tight_dist * 2.1
-                return {
-                    "side": "LONG",
-                    "strategy": "EXTREME_FUNDING_REVERSAL",
-                    "entry_price": close,
-                    "stop_loss": min(micro["low"], prev_micro["low"]) - tight_dist * 0.65,
-                    "take_profit": target,
-                    "size_multiplier": size_cap,
-                    "reason": "极端负费率恐慌，50%轻仓紧止损做多回归均线",
-                }
-        return None
-
-    # Core Engine: Zero-Lag Volume Breakout Momentum aligned with macro EMA20 vs EMA50
     ema20 = float(macro.get("ema20", close))
     ema50 = float(macro.get("ema50", macro.get("ema60", close)))
     macro_dir = "BULL" if ema20 > ema50 else ("BEAR" if ema20 < ema50 else regime_snap.get("trend_direction", "NONE"))

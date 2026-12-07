@@ -7,9 +7,9 @@
  *    (initializes a fresh 10,000 USDT isolated-margin account if cloud row does not exist yet).
  * 2. Fetch live USDT-M perpetual 15m klines, funding rates & OI from Binance Futures
  *    (with automatic OKX Perpetual failover if the cloud runner IP hits Binance HTTP 451).
- * 3. Run the exact shared Market Regime Detector (1H/4H), Strategy Router, Isolated-Margin
- *    Risk Engine (<=20% / <=10% margin cap, <=5 positions, 1.5R 40% partial close + BE,
- *    2.0xATR trailing, 1.0xATR High-Vol tighten, daily -5% loss lock, liquidation guard).
+ * 3. Run the pure Volume Breakout Momentum (15m default) strategy 24/7 with Isolated-Margin
+ *    Risk Engine (<=20% margin cap, <=5 positions, 1.5R 40% partial close + BE, 2.0xATR trailing,
+ *    daily -5% loss lock, liquidation guard; High-Vol lock/1.0xATR tighten & Bollinger/Extreme disabled).
  * 4. Optional async Webhook notification push for any newly opened/reduced/closed/blocked events.
  * 5. Guarded write back to Supabase (with pre-write Anti-Overwrite Guard + mid-run reset/settings reconciliation).
  */
@@ -44,7 +44,7 @@ async function pushWebhookIfConfigured(
 
   const lower = clean.toLowerCase();
   for (const al of alerts) {
-    const stratTag = al.strategy_label ?? al.strategy ?? '动态风控趋势路由';
+    const stratTag = al.strategy_label ?? al.strategy ?? '放量突破动量';
     const text = `[AlphaRegime 云端托管] ${al.title}\n标的: ${al.symbol} | 触发策略: ${stratTag} | 级别: ${al.severity}\n${al.message}`;
     const payload = lower.includes('oapi.dingtalk.com')
       ? { msgtype: 'text', text: { content: text } }
@@ -211,8 +211,8 @@ async function main(): Promise<void> {
 
   console.log(
     `[Step 3-5] Synced to Supabase successfully in ${elapsedMs}ms!\n` +
-      `  Strategy Mode    : 动态风控趋势路由（震荡空仓版 · 无布林带回归 · EMA20/50直通）\n` +
-      `  Signal / Guard   : signal=${activeCfg.signalTimeframe || '15m'}, macro=${activeCfg.macroTimeframe}, cooldown=${activeCfg.stopLossCooldownBars ?? 3}bars, extreme_reversal=${activeCfg.enableExtremeReversal ? 'ON' : 'OFF'}\n` +
+      `  Strategy Mode    : 纯放量突破动量（${activeCfg.signalTimeframe || '15m'} · 1.5R平40%保本 + 2.0×ATR追踪）\n` +
+      `  Guard Profile    : 高危锁仓=OFF, 高危1.0×ATR收紧=OFF, 布林带回归=OFF, 极端反转=OFF, 止损冷却=${activeCfg.stopLossCooldownBars ?? 3}bars\n` +
       `  Summary          : ${finalDoc.last_scan_summary}\n` +
       `  Total Equity     : $${a.total_equity.toFixed(2)} (${a.total_return_pct >= 0 ? '+' : ''}${a.total_return_pct.toFixed(2)}%)\n` +
       `  Wallet Balance   : $${a.wallet_balance.toFixed(2)}\n` +
@@ -220,7 +220,7 @@ async function main(): Promise<void> {
       `  Open Positions   : ${finalState.positions.length}/${a.max_concurrent_positions}\n` +
       `  Scan Count       : ${run.prevScanCount} -> ${run.nextScanCount} (persisted to Supabase)\n` +
       `  Trades Executed  : opened=${run.cycle.opened}, partial_1.5R=${run.cycle.partialClosed}, closed=${run.cycle.closed}, total_history=${finalState.stats.total_trades}\n` +
-      `  Risk Blocks      : high_vol_blocked=${run.cycle.highVolBlocked}, cooldown_blocked=${run.cycle.cooldownBlocked}\n` +
+      `  Cooldown Blocks  : cooldown_blocked=${run.cycle.cooldownBlocked}\n` +
       `  Updated At (UTC) : ${new Date(finalDoc.updated_at).toISOString()}`
   );
 }

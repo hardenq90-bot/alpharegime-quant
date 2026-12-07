@@ -137,6 +137,16 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
       )}
 
       <div className="p-4 space-y-5 overflow-y-auto max-h-[calc(100vh-120px)]">
+        {/* Active Core Strategy Banner */}
+        <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/35 space-y-1">
+          <div className="text-xs font-bold text-emerald-300">
+            主引擎：纯放量突破动量（{config.signalTimeframe || '15m'}）
+          </div>
+          <p className="text-[11px] text-slate-300 leading-relaxed">
+            全天候执行 {config.signalTimeframe || '15m'} 放量突破（1.5R平40% + 移损保本 + {config.breakoutTrailingAtr.toFixed(1)}×ATR追踪，大周期 EMA20/50 顺势过滤）。已彻底关闭高危1.0×ATR收紧、高危锁仓拦截、布林带回归与极端费率反转。
+          </p>
+        </div>
+
         {/* Section 1: Regime Detector Thresholds */}
         <section className="space-y-3.5">
           <div className="flex items-center justify-between border-b border-slate-800/80 pb-1.5">
@@ -333,56 +343,25 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
             onChange={(v) => update('breakoutTrailingAtr', v)}
           />
 
-          {/* Optional Extreme Funding Reversal Switch (Default OFF) */}
-          <div className="p-2.5 rounded-lg bg-slate-900/75 border border-slate-800 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <div className="text-xs font-medium text-slate-200">
-                  极端费率反转策略 (可选)
-                </div>
-                <div className="text-[10px] text-slate-500">
-                  默认关闭，开启后在极端情绪态以轻仓逆势反转
-                </div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={Boolean(config.enableExtremeReversal)}
-                onClick={() => update('enableExtremeReversal', !config.enableExtremeReversal)}
-                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer shrink-0 ${
-                  config.enableExtremeReversal ? 'bg-purple-500' : 'bg-slate-700'
-                }`}
-              >
-                <span
-                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                    config.enableExtremeReversal ? 'translate-x-4.5' : 'translate-x-1'
-                  }`}
-                />
-              </button>
+          {/* Disabled Sub-Strategies Status */}
+          <div className="p-2.5 rounded-lg bg-slate-900/75 border border-slate-800 space-y-1.5 text-[11px]">
+            <div className="font-semibold text-slate-200">
+              已关闭模块（不参与自动开平仓）
             </div>
-
-            {config.enableExtremeReversal && (
-              <SliderField
-                label="极端情绪单笔仓位上限"
-                hint="极端费率反转策略自动降仓比例"
-                value={config.extremeSentimentSizeRatio * 100}
-                min={20}
-                max={100}
-                step={5}
-                display={`${(config.extremeSentimentSizeRatio * 100).toFixed(0)}%`}
-                onChange={(v) => update('extremeSentimentSizeRatio', v / 100)}
-              />
-            )}
-          </div>
-
-          {/* Ranging Mode Policy Notice */}
-          <div className="p-2.5 rounded-lg bg-amber-500/5 border border-amber-500/25 text-[11px] space-y-1">
-            <div className="font-semibold text-amber-300">
-              宽幅震荡动作：空仓观望 (CASH / FLAT)
+            <div className="flex flex-wrap gap-1.5 text-[10px]">
+              <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
+                高危1.0×ATR收紧：关闭
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
+                高危锁仓拦截：关闭
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
+                布林带+RSI回归：关闭
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-400">
+                极端费率反转：关闭
+              </span>
             </div>
-            <p className="text-slate-400 leading-relaxed">
-              已剥离布林带+RSI均值回归，震荡期不逆势开单；非高危波动下触发强放量突破且满足大周期 EMA20/50 方向过滤时零滞后直通开仓。
-            </p>
           </div>
         </section>
 

@@ -16,7 +16,7 @@ import {
   StepForward,
 } from 'lucide-react';
 import type { DataSourceMode, LiveFeedStatus } from '../engine/binanceFeed.ts';
-import type { MacroTimeframe } from '../engine/types.ts';
+import type { MacroTimeframe, SignalTimeframe } from '../engine/types.ts';
 import type { PaperStateResponse } from '../services/paperApi.ts';
 import type { CloudSyncStatus } from '../services/paperCloudSync.ts';
 
@@ -26,6 +26,7 @@ interface HeaderBarProps {
   activeTab: ActiveTab;
   onSelectTab: (tab: ActiveTab) => void;
   macroTimeframe: MacroTimeframe;
+  signalTimeframe: SignalTimeframe;
   onChangeTimeframe: (tf: MacroTimeframe) => void;
   dataSource: DataSourceMode;
   onChangeDataSource: (mode: DataSourceMode) => void;
@@ -53,6 +54,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   activeTab,
   onSelectTab,
   macroTimeframe,
+  signalTimeframe,
   onChangeTimeframe,
   dataSource,
   onChangeDataSource,
@@ -120,9 +122,16 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 <span className="hidden sm:inline-block text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
                   USDT-PERP
                 </span>
+                <span
+                  data-testid="active-engine-badge"
+                  className="hidden md:inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 whitespace-nowrap"
+                  title="当前全自动模拟盘与云端定时托管默认运行引擎：纯放量突破动量（1.5R平40%+保本+2.0×ATR追踪，无高危锁仓/收紧）"
+                >
+                  纯放量突破动量（{signalTimeframe}）
+                </span>
               </div>
               <p className="text-[11px] text-slate-400 hidden 2xl:block">
-                市场状态识别 + 动态策略路由 + 全自动模拟盘
+                纯放量突破动量（{signalTimeframe}） · 1.5R分批保本 + 2.0×ATR追踪 · 24H 云端模拟盘
               </p>
             </div>
           </div>
