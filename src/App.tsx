@@ -697,6 +697,7 @@ export default function App() {
             max_concurrent_positions: Math.min(5, cur.account.max_concurrent_positions),
             max_daily_loss_pct: cur.account.max_daily_loss_pct,
             taker_fee_rate: cur.account.taker_fee_rate,
+            maker_fee_rate: cur.account.maker_fee_rate,
             slippage_rate: cur.account.slippage_rate,
             webhook_enabled: cur.account.webhook_enabled,
             webhook_url: cur.account.webhook_url,
@@ -862,18 +863,24 @@ export default function App() {
     );
   }, []);
 
-  // Explicit "保存策略参数到云端" button click -> targeted engine_config update through guards!
+  // Explicit "保存策略参数到云端" button click -> targeted engine_config + Maker/Taker fee update through guards!
   const handleSaveEngineConfigToCloud = useCallback(async () => {
     const ok = await executeTargetedCloudWrite(
       'save-engine-config',
       (cur, ts) => ({
         ...cur,
         updated_at: ts,
+        account: {
+          ...cur.account,
+          maker_fee_rate: configRef.current.makerFeeRate ?? 0.0002,
+          taker_fee_rate: configRef.current.takerFeeRate ?? 0.0005,
+          slippage_rate: configRef.current.slippageRate ?? 0.0003,
+        },
         engine_config: { ...configRef.current },
       }),
       {
-        successTitle: '策略参数已保存至云端',
-        successMessage: '云端 24H 自动托管将在下次扫描周期应用最新策略参数。',
+        successTitle: '策略与费率参数已保存至云端',
+        successMessage: `Maker ${((configRef.current.makerFeeRate ?? 0.0002) * 100).toFixed(2)}% / Taker ${(configRef.current.takerFeeRate * 100).toFixed(2)}% 与策略参数已同步至 Supabase。`,
       }
     );
     if (ok) {

@@ -6,7 +6,12 @@ import {
 } from './indicators.ts';
 import { evaluateRegimeSeries } from './regimeDetector.ts';
 import { evaluateBreakoutMomentumSignal } from './strategies.ts';
-import { DEFAULT_ENGINE_CONFIG } from './types.ts';
+import {
+  BINANCE_MAKER_FEE_RATE,
+  BINANCE_MARKET_SLIPPAGE_RATE,
+  BINANCE_TAKER_FEE_RATE,
+  DEFAULT_ENGINE_CONFIG,
+} from './types.ts';
 import type {
   Candle,
   EngineConfig,
@@ -115,8 +120,9 @@ export function createDefaultPaperDoc(
     leverage: 5,
     risk_per_trade_pct: 1.5,
     max_position_margin_pct: 20.0,
-    taker_fee_rate: 0.0005, // 0.05%
-    slippage_rate: 0.0005, // 0.05%
+    taker_fee_rate: engineConfig.takerFeeRate ?? BINANCE_TAKER_FEE_RATE, // 0.0500% market order fee
+    maker_fee_rate: engineConfig.makerFeeRate ?? BINANCE_MAKER_FEE_RATE, // 0.0200% limit order fee (1.5R TP)
+    slippage_rate: engineConfig.slippageRate ?? BINANCE_MARKET_SLIPPAGE_RATE, // 0.0300% market order slippage (Maker = 0)
     maintenance_margin_rate: 0.005,
     max_daily_loss_pct: 5.0,
     max_concurrent_positions: 5,
@@ -570,6 +576,8 @@ export function closePaperPosition(
     closeReason: string;
     closeRatio?: number;
     isLiquidation?: boolean;
+    /** 'MAKER' for limit orders (e.g., 1.5R partial TP -> makerFeeRate + 0 slippage); 'TAKER' for market orders */
+    orderType?: 'MAKER' | 'TAKER';
     timestampMs?: number;
   }
 ): { doc: PersistedPaperDoc; trade: PaperTrade | null } {
@@ -582,14 +590,17 @@ export function closePaperPosition(
   const ratio = Math.max(0.05, Math.min(1.0, params.closeRatio ?? 1.0));
   const isPartial = ratio < 0.999;
   const isLiq = Boolean(params.isLiquidation);
+  const isMakerOrder = !isLiq && params.orderType === 'MAKER';
 
   const closeQty = isPartial ? pos.remaining_qty * ratio : pos.remaining_qty;
   const marginReleased = isPartial ? pos.isolated_margin * ratio : pos.isolated_margin;
   const entryFeeShare = isPartial ? pos.entry_fee_remaining * ratio : pos.entry_fee_remaining;
   const entrySlipShare = isPartial ? pos.entry_slippage_remaining * ratio : pos.entry_slippage_remaining;
 
-  const feeRate = doc.account.taker_fee_rate;
-  const slipRate = doc.account.slippage_rate;
+  const takerFeeRate = doc.account.taker_fee_rate ?? BINANCE_TAKER_FEE_RATE;
+  const makerFeeRate = doc.account.maker_fee_rate ?? BINANCE_MAKER_FEE_RATE;
+  const feeRate = isMakerOrder ? makerFeeRate : takerFeeRate;
+  const slipRate = isMakerOrder ? 0 : (doc.account.slippage_rate ?? BINANCE_MARKET_SLIPPAGE_RATE);
 
   let fillPrice: number;
   let totalFee: number;
@@ -600,13 +611,24 @@ export function closePaperPosition(
 
   if (isLiq) {
     fillPrice = pos.liq_price;
-    const exitFee = closeQty * fillPrice * feeRate;
+    const exitFee = closeQty * fillPrice * takerFeeRate;
     totalFee = entryFeeShare + exitFee;
     totalSlip = entrySlipShare;
     grossPnl = -marginReleased;
     pnlToWallet = -marginReleased;
     netPnl = -marginReleased - entryFeeShare;
+  } else if (isMakerOrder) {
+    // Limit order (Maker): exact limit fill price, ZERO exit slippage, Maker 0.02% fee!
+    fillPrice = params.rawExitPrice;
+    const exitFee = closeQty * fillPrice * feeRate;
+    const pnlWithSlip = calcUnrealized(pos.side, pos.entry_price, fillPrice, closeQty);
+    grossPnl = calcUnrealized(pos.side, pos.raw_entry_price, params.rawExitPrice, closeQty);
+    totalFee = entryFeeShare + exitFee;
+    totalSlip = entrySlipShare; // 0 exit slippage on Maker limit order
+    pnlToWallet = Math.max(-marginReleased, pnlWithSlip - exitFee);
+    netPnl = Math.max(-marginReleased - entryFeeShare, pnlWithSlip - totalFee);
   } else {
+    // Market order (Taker): directional slippage + Taker 0.05% fee
     const sl = applyPaperSlippage(params.rawExitPrice, pos.side, false, slipRate);
     fillPrice = sl.fillPrice;
     const exitFee = closeQty * fillPrice * feeRate;
@@ -869,19 +891,21 @@ export function runLocalPaperScanCycle(
         (pos.side === 'LONG' && markPrice >= triggerP) ||
         (pos.side === 'SHORT' && markPrice <= triggerP);
       if (reached) {
+        // 1.5R partial take-profit (40%): executes as a Maker limit order at triggerP with Maker 0.02% fee & ZERO slippage!
         const res = closePaperPosition(doc, {
           positionId: pos.id,
-          rawExitPrice: markPrice,
+          rawExitPrice: triggerP,
           exitRegime: curRegime,
-          closeReason: `${rMult.toFixed(1)}R 减仓 (${Math.round(closeRatio * 100)}%) + 止损移至保本`,
+          closeReason: `${rMult.toFixed(1)}R 限价减仓 (${Math.round(closeRatio * 100)}% · Maker) + 止损移至保本`,
           closeRatio,
+          orderType: 'MAKER',
           timestampMs: ts,
         });
         doc = res.doc;
         const updatedPos = doc.positions.find((p) => p.id === pos.id);
         if (updatedPos) {
           updatedPos.partial_tp_done = true;
-          updatedPos.partial_tp_price = markPrice;
+          updatedPos.partial_tp_price = triggerP;
           updatedPos.current_stop_loss =
             updatedPos.side === 'LONG'
               ? Math.max(updatedPos.current_stop_loss, updatedPos.entry_price)

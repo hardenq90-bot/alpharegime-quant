@@ -365,44 +365,68 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
           </div>
         </section>
 
-        {/* Section 3: Backtest Fees, Slippage & Funding */}
+        {/* Section 3: Real Binance Maker/Taker Fees, Slippage & Funding */}
         <section className="space-y-3">
           <div className="flex items-center justify-between border-b border-slate-800/80 pb-1.5">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
-              3. 回测成本模型 (费率/滑点/资金费)
+              3. 真实币安合约费率与成本模型
             </span>
           </div>
 
           <div className="grid grid-cols-2 gap-2.5">
             <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
-              <div className="text-[10px] text-slate-400 mb-1">Taker 手续费 (%)</div>
+              <div className="text-[10px] text-emerald-300 font-medium mb-1">Maker 挂单费率 (%)</div>
               <input
                 type="number"
-                step={0.01}
+                step={0.005}
                 min={0}
                 max={0.2}
-                value={Number((config.takerFeeRate * 100).toFixed(3))}
+                value={Number(((config.makerFeeRate ?? 0.0002) * 100).toFixed(4))}
+                onChange={(e) =>
+                  update('makerFeeRate', Math.max(0, (parseFloat(e.target.value) || 0) / 100))
+                }
+                className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100"
+              />
+              <div className="text-[9.5px] text-slate-500 mt-1">1.5R 限价止盈 · 滑点 0%</div>
+            </div>
+            <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
+              <div className="text-[10px] text-amber-300 font-medium mb-1">Taker 吃单费率 (%)</div>
+              <input
+                type="number"
+                step={0.005}
+                min={0}
+                max={0.2}
+                value={Number((config.takerFeeRate * 100).toFixed(4))}
                 onChange={(e) =>
                   update('takerFeeRate', Math.max(0, (parseFloat(e.target.value) || 0) / 100))
                 }
                 className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100"
               />
-            </div>
-            <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
-              <div className="text-[10px] text-slate-400 mb-1">双边滑点 (%)</div>
-              <input
-                type="number"
-                step={0.01}
-                min={0}
-                max={0.2}
-                value={Number((config.slippageRate * 100).toFixed(3))}
-                onChange={(e) =>
-                  update('slippageRate', Math.max(0, (parseFloat(e.target.value) || 0) / 100))
-                }
-                className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100"
-              />
+              <div className="text-[9.5px] text-slate-500 mt-1">市价开仓/止损/追踪/手动</div>
             </div>
           </div>
+
+          <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-[11px] font-medium text-slate-200">市价单滑点 (Taker Slippage %)</div>
+              <div className="text-[10px] text-slate-500">仅市价单扣滑点，1.5R Maker 限价单滑点恒为 0%</div>
+            </div>
+            <input
+              type="number"
+              step={0.01}
+              min={0}
+              max={0.2}
+              value={Number((config.slippageRate * 100).toFixed(4))}
+              onChange={(e) =>
+                update('slippageRate', Math.max(0, (parseFloat(e.target.value) || 0) / 100))
+              }
+              className="w-20 shrink-0 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100 text-right"
+            />
+          </div>
+
+          <p className="text-[10px] text-slate-500 leading-relaxed">
+            默认采用币安 USDT 永续 VIP0 费率（Maker 0.02% / Taker 0.05%）；开启 BNB 9 折抵扣或升级 VIP 后可直接微调并点击顶部「保存参数到云端」同步至云端模拟盘。
+          </p>
 
           <label className="flex items-center justify-between p-2.5 rounded-lg bg-slate-900/70 border border-slate-800 cursor-pointer">
             <div>

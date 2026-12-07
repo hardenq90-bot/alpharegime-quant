@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { DEFAULT_ENGINE_CONFIG } from '../types.ts';
+import {
+  BINANCE_MAKER_FEE_RATE,
+  BINANCE_MARKET_SLIPPAGE_RATE,
+  BINANCE_TAKER_FEE_RATE,
+  DEFAULT_ENGINE_CONFIG,
+} from '../types.ts';
 import type {
   Candle,
   EngineConfig,
@@ -35,6 +40,7 @@ import {
 } from '../localPaperEngine.ts';
 import {
   evaluateAntiOverwriteGuard,
+  normalizePaperDoc,
   pushPaperStateToCloud,
 } from '../../services/paperCloudSync.ts';
 
@@ -1171,4 +1177,167 @@ test('Upgraded Strategy Router: Ranging CASH/FLAT, Zero-Lag EMA20/50 Breakout, 3
   const coolAlert = scanBlocked.doc.alerts.find((a) => a.event_type === 'RISK_COOLDOWN_BLOCKED');
   assert.equal(coolAlert?.strategy, 'STOP_LOSS_COOLDOWN');
   assert.ok((coolAlert?.strategy_label ?? '').includes('止损冷却'));
+});
+
+test('Binance Real Fee Model: Taker 0.05% + 0.03% Slippage on Market Orders & Maker 0.02% + 0 Slippage on 1.5R Limit TP', () => {
+  // 1. Default constants check
+  assert.equal(BINANCE_TAKER_FEE_RATE, 0.0005);
+  assert.equal(BINANCE_MAKER_FEE_RATE, 0.0002);
+  assert.equal(BINANCE_MARKET_SLIPPAGE_RATE, 0.0003);
+  assert.equal(DEFAULT_ENGINE_CONFIG.takerFeeRate, 0.0005);
+  assert.equal(DEFAULT_ENGINE_CONFIG.makerFeeRate, 0.0002);
+  assert.equal(DEFAULT_ENGINE_CONFIG.slippageRate, 0.0003);
+
+  // 2. Backtest Router (strategyRouter.ts): verify Market Entry (Taker 0.05% + 0.03% slip) vs 1.5R Partial TP (Maker 0.02% + 0 slip)
+  const cfg: EngineConfig = { ...DEFAULT_ENGINE_CONFIG };
+  const bullMacro = makeMacroIndicator({ adx14: 30, ema20: 104, ema50: 101, ema60: 100, emaSpreadPct: 0.04, close: 105 });
+  const snap = evaluateRegimeBar('BTCUSDT', '1H', bullMacro, createInitialRegimeState(), cfg);
+  const entryBar: Candle = {
+    timestamp: Date.UTC(2026, 11, 4, 1, 0, 0),
+    open: 100.2,
+    high: 101.2,
+    low: 100.0,
+    close: 101.0,
+    volume: 1200,
+    fundingRate: 0.0001,
+    openInterest: 1e9,
+  };
+  const entryMicro = makeMicroIndicator({
+    timestamp: entryBar.timestamp,
+    open: entryBar.open,
+    high: entryBar.high,
+    low: entryBar.low,
+    close: entryBar.close,
+    atr14: 1.0,
+    volumeRatio: 2.2,
+    prevHigh20: 100.5,
+    ema20: 100.0,
+  });
+  const sOpen = processRouterBar({
+    symbol: 'BTCUSDT',
+    bar: entryBar,
+    micro: entryMicro,
+    prevMicro: makeMicroIndicator({ close: 100.0, atr14: 1.0 }),
+    regimeSnap: snap,
+    position: null,
+    equity: 100_000,
+    config: cfg,
+    mode: 'SINGLE_BREAKOUT',
+    tradeSeq: 1,
+  });
+  assert.ok(sOpen.position);
+  const expectedEntryFill = 101.0 * (1 + 0.0003);
+  assert.ok(Math.abs(sOpen.position.entryPrice - expectedEntryFill) < 1e-9, 'Market LONG entry must apply 0.03% slippage');
+  const expectedEntryFee = sOpen.position.initialNotional * 0.0005;
+  assert.ok(Math.abs(sOpen.position.accumulatedFees - expectedEntryFee) < 1e-6, 'Market entry must charge exact 0.05% Taker fee');
+  const slipBeforePartial = sOpen.position.accumulatedSlippage;
+
+  // Trigger 1.5R partial TP (40%): must fill at EXACT trigger price with 0 additional slippage and 0.02% Maker fee!
+  const trigger15R = sOpen.position.entryPrice + 1.5 * sOpen.position.initialRiskR;
+  const tpBar: Candle = {
+    timestamp: Date.UTC(2026, 11, 4, 1, 15, 0),
+    open: 101.5,
+    high: trigger15R + 0.5,
+    low: 101.2,
+    close: trigger15R + 0.2,
+    volume: 900,
+    fundingRate: 0.0001,
+    openInterest: 1e9,
+  };
+  const sPartial = processRouterBar({
+    symbol: 'BTCUSDT',
+    bar: tpBar,
+    micro: makeMicroIndicator({ timestamp: tpBar.timestamp, close: tpBar.close, atr14: 1.0 }),
+    prevMicro: entryMicro,
+    regimeSnap: snap,
+    position: sOpen.position,
+    equity: sOpen.equity,
+    config: cfg,
+    mode: 'SINGLE_BREAKOUT',
+    tradeSeq: 1,
+  });
+  assert.ok(sPartial.position?.partialTpDone);
+  assert.ok(
+    Math.abs((sPartial.position.partialTpPrice ?? 0) - trigger15R) < 1e-9,
+    '1.5R limit partial TP must fill at exact trigger price with ZERO slippage'
+  );
+  assert.ok(
+    Math.abs(sPartial.position.accumulatedSlippage - slipBeforePartial) < 1e-9,
+    '1.5R limit partial TP must add 0 slippage'
+  );
+  const partialCloseQty = sOpen.position.initialQty * 0.4;
+  const expectedMakerFee = partialCloseQty * trigger15R * 0.0002;
+  assert.ok(
+    Math.abs(sPartial.position.accumulatedFees - (expectedEntryFee + expectedMakerFee)) < 1e-6,
+    '1.5R limit partial TP must charge exact 0.02% Maker fee'
+  );
+
+  // 3. Paper Engine (localPaperEngine.ts): verify exact Maker 0.02%/0-slip on 1.5R partial TP & Taker 0.05%/0.03%-slip on stop/manual close
+  let pDoc = createDefaultPaperDoc(10000, cfg, 'fee-test', Date.UTC(2026, 11, 4, 2, 0, 0));
+  assert.equal(pDoc.account.maker_fee_rate, 0.0002);
+  assert.equal(pDoc.account.taker_fee_rate, 0.0005);
+  assert.equal(pDoc.account.slippage_rate, 0.0003);
+
+  const pOpen = openPaperPosition(pDoc, {
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    rawPrice: 50000,
+    stopLoss: 49000,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+  });
+  assert.ok(pOpen.position);
+  assert.ok(Math.abs(pOpen.position.entry_price - 50000 * 1.0003) < 1e-6);
+  const entrySlip40 = pOpen.position.entry_slippage_remaining * 0.4;
+  const entryFee40 = pOpen.position.entry_fee_remaining * 0.4;
+
+  // 1.5R partial close via Maker limit order -> 0 exit slippage, 0.02% exit fee
+  const limitTarget = pOpen.position.entry_price + 1.5 * pOpen.position.initial_risk_r;
+  const pMaker = closePaperPosition(pOpen.doc, {
+    positionId: pOpen.position.id,
+    rawExitPrice: limitTarget,
+    exitRegime: 'TRENDING',
+    closeReason: '1.5R 限价减仓 (40% · Maker)',
+    closeRatio: 0.4,
+    orderType: 'MAKER',
+  });
+  assert.ok(pMaker.trade);
+  assert.ok(Math.abs(pMaker.trade.exit_price - limitTarget) < 1e-9, 'Paper Maker partial TP must have 0 exit slippage');
+  assert.ok(Math.abs(pMaker.trade.slippage - entrySlip40) < 1e-6, 'Paper Maker partial TP total slippage must equal only entry share (0 exit slip)');
+  const expectedPaperMakerExitFee = pMaker.trade.qty * limitTarget * 0.0002;
+  assert.ok(Math.abs(pMaker.trade.fee - (entryFee40 + expectedPaperMakerExitFee)) < 1e-6, 'Paper Maker partial TP must charge exact 0.02% Maker exit fee');
+
+  // Remaining 60% closed via market Taker order -> 0.03% exit slippage + 0.05% Taker exit fee
+  const remPos = pMaker.doc.positions[0];
+  const pTaker = closePaperPosition(pMaker.doc, {
+    positionId: remPos.id,
+    rawExitPrice: 52000,
+    exitRegime: 'TRENDING',
+    closeReason: '手动市价平仓',
+    closeRatio: 1.0,
+    orderType: 'TAKER',
+  });
+  assert.ok(pTaker.trade);
+  const expectedTakerExitFill = 52000 * (1 - 0.0003);
+  assert.ok(Math.abs(pTaker.trade.exit_price - expectedTakerExitFill) < 1e-6, 'Market Taker exit must apply 0.03% slippage');
+  const expectedPaperTakerExitFee = remPos.remaining_qty * expectedTakerExitFill * 0.0005;
+  assert.ok(
+    Math.abs(pTaker.trade.fee - (remPos.entry_fee_remaining + expectedPaperTakerExitFee)) < 1e-6,
+    'Market Taker exit must charge exact 0.05% Taker fee'
+  );
+
+  // 4. Non-destructive legacy Supabase row migration preserves balances/scan_count while upgrading fees
+  const legacyRaw = structuredClone(pTaker.doc) as unknown as Record<string, unknown>;
+  const legacyAcct = legacyRaw.account as Record<string, unknown>;
+  delete legacyAcct.maker_fee_rate;
+  legacyAcct.slippage_rate = 0.0005;
+  legacyRaw.scan_count = 330;
+  const migrated = normalizePaperDoc(legacyRaw, 'test-migrate');
+  assert.ok(migrated);
+  assert.equal(migrated.scan_count, 330);
+  assert.equal(migrated.trades.length, 2, 'Migration must preserve all existing trades');
+  assert.equal(migrated.account.maker_fee_rate, 0.0002);
+  assert.equal(migrated.account.taker_fee_rate, 0.0005);
+  assert.equal(migrated.account.slippage_rate, 0.0003);
 });

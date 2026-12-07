@@ -8,7 +8,12 @@ import {
   recomputeAccountDerived,
 } from '../engine/localPaperEngine.ts';
 import type { PersistedPaperDoc } from '../engine/localPaperEngine.ts';
-import { DEFAULT_ENGINE_CONFIG } from '../engine/types.ts';
+import {
+  BINANCE_MAKER_FEE_RATE,
+  BINANCE_MARKET_SLIPPAGE_RATE,
+  BINANCE_TAKER_FEE_RATE,
+  DEFAULT_ENGINE_CONFIG,
+} from '../engine/types.ts';
 
 export const LOCAL_PAPER_STORAGE_KEY = 'alpharegime_paper_account_state_v1';
 const CLIENT_ID_KEY = 'alpharegime_client_id_v1';
@@ -177,6 +182,22 @@ export function normalizePaperDoc(
     Number(accRaw.total_scans) || 0
   );
 
+  // Seamless non-destructive migration for pre-Maker/Taker cloud rows (preserves all balances, positions, trades & scan_count)
+  const rawEngineCfg =
+    inner.engine_config && typeof inner.engine_config === 'object'
+      ? (inner.engine_config as Partial<PersistedPaperDoc['engine_config']>)
+      : {};
+  const isLegacyFeeRow = accRaw.maker_fee_rate === undefined;
+  const resolvedMakerFee = isLegacyFeeRow
+    ? (rawEngineCfg.makerFeeRate ?? BINANCE_MAKER_FEE_RATE)
+    : Number(accRaw.maker_fee_rate);
+  const resolvedTakerFee = isLegacyFeeRow
+    ? BINANCE_TAKER_FEE_RATE
+    : Number(accRaw.taker_fee_rate ?? BINANCE_TAKER_FEE_RATE);
+  const resolvedSlippage = isLegacyFeeRow
+    ? BINANCE_MARKET_SLIPPAGE_RATE
+    : Number(accRaw.slippage_rate ?? BINANCE_MARKET_SLIPPAGE_RATE);
+
   const doc: PersistedPaperDoc = {
     version: Number(inner.version) || 1,
     updated_at: updatedMs > 0 ? updatedMs : 0,
@@ -186,6 +207,9 @@ export function normalizePaperDoc(
     account: {
       ...base.account,
       ...accRaw,
+      maker_fee_rate: resolvedMakerFee,
+      taker_fee_rate: resolvedTakerFee,
+      slippage_rate: resolvedSlippage,
       total_scans: resolvedScanCount,
       scan_count: resolvedScanCount,
       // Enforce safety caps on load
@@ -208,9 +232,10 @@ export function normalizePaperDoc(
     alerts: Array.isArray(inner.alerts) ? (inner.alerts as PersistedPaperDoc['alerts']) : [],
     engine_config: {
       ...DEFAULT_ENGINE_CONFIG,
-      ...(inner.engine_config && typeof inner.engine_config === 'object'
-        ? (inner.engine_config as Partial<PersistedPaperDoc['engine_config']>)
-        : {}),
+      ...rawEngineCfg,
+      makerFeeRate: rawEngineCfg.makerFeeRate ?? resolvedMakerFee,
+      takerFeeRate: isLegacyFeeRow ? resolvedTakerFee : (rawEngineCfg.takerFeeRate ?? resolvedTakerFee),
+      slippageRate: isLegacyFeeRow ? resolvedSlippage : (rawEngineCfg.slippageRate ?? resolvedSlippage),
     },
     last_scan_summary:
       typeof inner.last_scan_summary === 'string'

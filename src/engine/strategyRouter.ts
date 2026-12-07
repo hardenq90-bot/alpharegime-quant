@@ -285,16 +285,13 @@ export function processRouterBar(params: {
               : bar.low <= partialTriggerPrice;
 
           if (reachedPartial) {
+            // 1.5R partial TP (40%) executes as a Maker limit order: makerFeeRate (0.02%) + ZERO slippage!
             const closeQty = position.initialQty * config.breakoutPartialCloseRatio;
-            const { fillPrice, slippagePerUnit } = applySlippage(
-              partialTriggerPrice,
-              position.side,
-              false,
-              config.slippageRate
-            );
+            const fillPrice = partialTriggerPrice;
             const partialNotional = closeQty * fillPrice;
-            const partialFee = partialNotional * config.takerFeeRate;
-            const partialSlip = closeQty * slippagePerUnit;
+            const makerFeeRate = config.makerFeeRate ?? 0.0002;
+            const partialFee = partialNotional * makerFeeRate;
+            const partialSlip = 0;
             const partialPnlWithSlip = calcRawPnl(
               position.side,
               position.entryPrice,
@@ -338,7 +335,7 @@ export function processRouterBar(params: {
               regime: regimeSnap.regime,
               strategy: position.originStrategy,
               price: fillPrice,
-              detail: `浮盈达 ${config.breakoutPartialTpR}R：自动平仓 ${(config.breakoutPartialCloseRatio * 100).toFixed(0)}% @ ${fillPrice.toFixed(2)}`,
+              detail: `浮盈达 ${config.breakoutPartialTpR}R：限价挂单自动平仓 ${(config.breakoutPartialCloseRatio * 100).toFixed(0)}% @ ${fillPrice.toFixed(2)} (Maker ${((config.makerFeeRate ?? 0.0002) * 100).toFixed(2)}% · 零滑点)`,
             });
             events.push({
               timestamp: bar.timestamp,
@@ -359,19 +356,16 @@ export function processRouterBar(params: {
             : bar.low <= position.takeProfit;
 
         if (targetHit) {
+          // Fixed target take-profit executes as a limit (Maker) order with zero slippage
           const rawTarget =
             position.side === 'LONG'
               ? Math.max(bar.open, position.takeProfit)
               : Math.min(bar.open, position.takeProfit);
-          const { fillPrice, slippagePerUnit } = applySlippage(
-            rawTarget,
-            position.side,
-            false,
-            config.slippageRate
-          );
+          const fillPrice = rawTarget;
           const exitNotional = position.remainingQty * fillPrice;
-          const exitFee = exitNotional * config.takerFeeRate;
-          const exitSlipCost = position.remainingQty * slippagePerUnit;
+          const makerFeeRate = config.makerFeeRate ?? 0.0002;
+          const exitFee = exitNotional * makerFeeRate;
+          const exitSlipCost = 0;
 
           const remPnlWithSlip = calcRawPnl(
             position.side,

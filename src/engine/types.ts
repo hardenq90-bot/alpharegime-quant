@@ -128,6 +128,11 @@ export interface RegimeSnapshot {
   state: RegimeMachineState;
 }
 
+export const BINANCE_TAKER_FEE_RATE = 0.0005; // 0.0500% 市价吃单费率
+export const BINANCE_MAKER_FEE_RATE = 0.0002; // 0.0200% 限价挂单费率
+export const BINANCE_MARKET_SLIPPAGE_RATE = 0.0003; // 0.0300% 市价单滑点
+export const BINANCE_LIMIT_SLIPPAGE_RATE = 0; // 0% 限价挂单无滑点
+
 export interface EngineConfig {
   // Macro detection & signal execution timeframe
   macroTimeframe: MacroTimeframe;
@@ -159,12 +164,13 @@ export interface EngineConfig {
   rangeStopAtr: number; // default 1.5
   rangeTakeProfitMode: RangeTakeProfitMode; // default 'MID_BAND'
 
-  // Portfolio & realistic execution costs
+  // Portfolio & realistic execution costs (Binance USDT-M real fee model)
   initialCapital: number; // default 100000 USDT
-  baseNotionalPct: number; // default 0.25 (25% equity base notional per trade, 1x-equivalent or controlled leverage)
+  baseNotionalPct: number; // default 0.30
   leverage: number; // default 3
-  takerFeeRate: number; // default 0.0004 (0.04%)
-  slippageRate: number; // default 0.0003 (0.03%)
+  takerFeeRate: number; // default 0.0005 (0.0500% market orders: entry/SL/trailing/manual close)
+  makerFeeRate: number; // default 0.0002 (0.0200% limit orders: 1.5R partial TP, zero slippage)
+  slippageRate: number; // default 0.0003 (0.0300% market orders only; Maker orders = 0)
   includeFundingCost: boolean; // default true
 }
 
@@ -200,8 +206,9 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   initialCapital: 100000,
   baseNotionalPct: 0.3,
   leverage: 3,
-  takerFeeRate: 0.0004,
-  slippageRate: 0.0003,
+  takerFeeRate: BINANCE_TAKER_FEE_RATE,
+  makerFeeRate: BINANCE_MAKER_FEE_RATE,
+  slippageRate: BINANCE_MARKET_SLIPPAGE_RATE,
   includeFundingCost: true,
 };
 

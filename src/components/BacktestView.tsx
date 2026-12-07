@@ -325,8 +325,8 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
                 纯放量突破动量（{config.signalTimeframe || '15m'} 主策略） · 历史回测对比与参数寻优
               </h2>
               <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                信号 {config.signalTimeframe || '15m'} · 冷却 {config.stopLossCooldownBars ?? 3} 根 · 费率 {(config.takerFeeRate * 100).toFixed(2)}% + 滑点{' '}
-                {(config.slippageRate * 100).toFixed(2)}%
+                信号 {config.signalTimeframe || '15m'} · Maker {((config.makerFeeRate ?? 0.0002) * 100).toFixed(2)}% / Taker{' '}
+                {(config.takerFeeRate * 100).toFixed(2)}% · 市价滑点 {(config.slippageRate * 100).toFixed(2)}%
               </span>
             </div>
             <p className="text-xs text-slate-400">
@@ -1202,7 +1202,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
             </div>
             <div className="flex items-center justify-between p-2.5 rounded-lg bg-[#0a0f18] border border-slate-800">
               <span className="text-slate-400 font-sans">
-                双边 Taker 手续费 ({(config.takerFeeRate * 100).toFixed(2)}%)
+                真实手续费 (Maker {((config.makerFeeRate ?? 0.0002) * 100).toFixed(2)}% / Taker {(config.takerFeeRate * 100).toFixed(2)}%)
               </span>
               <span className="text-rose-400 font-semibold">
                 -${dynMetrics.totalFees.toFixed(2)}
@@ -1210,7 +1210,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
             </div>
             <div className="flex items-center justify-between p-2.5 rounded-lg bg-[#0a0f18] border border-slate-800">
               <span className="text-slate-400 font-sans">
-                成交滑点冲击 ({(config.slippageRate * 100).toFixed(2)}%, 高危 1.5×)
+                市价单滑点冲击 ({(config.slippageRate * 100).toFixed(2)}%, 1.5R 挂单 0%)
               </span>
               <span className="text-rose-400 font-semibold">
                 -${dynMetrics.totalSlippage.toFixed(2)}

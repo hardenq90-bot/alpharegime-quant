@@ -14,6 +14,7 @@ export interface PaperAccount {
   risk_per_trade_pct: number;
   max_position_margin_pct: number;
   taker_fee_rate: number;
+  maker_fee_rate: number;
   slippage_rate: number;
   maintenance_margin_rate: number;
   max_daily_loss_pct: number;
@@ -185,6 +186,7 @@ export function updatePaperConfig(
       | 'risk_per_trade_pct'
       | 'max_position_margin_pct'
       | 'taker_fee_rate'
+      | 'maker_fee_rate'
       | 'slippage_rate'
       | 'max_daily_loss_pct'
       | 'max_concurrent_positions'

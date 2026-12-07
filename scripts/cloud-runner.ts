@@ -212,6 +212,7 @@ async function main(): Promise<void> {
   console.log(
     `[Step 3-5] Synced to Supabase successfully in ${elapsedMs}ms!\n` +
       `  Strategy Mode    : 纯放量突破动量（${activeCfg.signalTimeframe || '15m'} · 1.5R平40%保本 + 2.0×ATR追踪）\n` +
+      `  Fee / Slippage   : Maker ${((a.maker_fee_rate ?? 0.0002) * 100).toFixed(2)}% (1.5R限价0滑点) / Taker ${(a.taker_fee_rate * 100).toFixed(2)}% (市价滑点 ${(a.slippage_rate * 100).toFixed(2)}%)\n` +
       `  Guard Profile    : 高危锁仓=OFF, 高危1.0×ATR收紧=OFF, 布林带回归=OFF, 极端反转=OFF, 止损冷却=${activeCfg.stopLossCooldownBars ?? 3}bars\n` +
       `  Summary          : ${finalDoc.last_scan_summary}\n` +
       `  Total Equity     : $${a.total_equity.toFixed(2)} (${a.total_return_pct >= 0 ? '+' : ''}${a.total_return_pct.toFixed(2)}%)\n` +
