@@ -216,7 +216,17 @@ def detect_rsi_divergence(candles: List[Candle], rsi_arr: List[float], idx: int)
     return "NONE"
 
 
+def get_signal_group_size(signal_tf: str) -> int:
+    if signal_tf == "30m":
+        return 2
+    if signal_tf == "1h":
+        return 4
+    return 1
+
+
 def aggregate_candles(candles_15m: List[Candle], group_size: int) -> List[Candle]:
+    if group_size <= 1:
+        return candles_15m
     bucket_ms = group_size * 15 * 60 * 1000
     result: List[Candle] = []
     cur_key = -1
@@ -264,6 +274,7 @@ def evaluate_regime_latest(
     closes = [c.close for c in macro_candles]
 
     ema20_arr = compute_ema(closes, 20)
+    ema50_arr = compute_ema(closes, 50)
     ema60_arr = compute_ema(closes, 60)
     atr14_arr = compute_wilder_atr(macro_candles, 14)
     atr20_arr = compute_wilder_atr(macro_candles, 20)
@@ -292,6 +303,7 @@ def evaluate_regime_latest(
 
     for i, c in enumerate(macro_candles):
         ema20 = ema20_arr[i] if math.isfinite(ema20_arr[i]) else c.close
+        ema50 = ema50_arr[i] if math.isfinite(ema50_arr[i]) else c.close
         ema60 = ema60_arr[i] if math.isfinite(ema60_arr[i]) else c.close
         spread = (ema20 - ema60) / ema60 if ema60 > 0 else 0.0
         atr14 = atr14_arr[i] if math.isfinite(atr14_arr[i]) else max(c.high - c.low, c.close * 0.005)
@@ -383,6 +395,7 @@ def evaluate_regime_latest(
             "close": c.close,
             "adx14": adx14,
             "ema20": ema20,
+            "ema50": ema50,
             "ema60": ema60,
             "ema_alignment": alignment,
             "atr14": atr14,
@@ -397,11 +410,12 @@ def evaluate_regime_latest(
             "bb_lower": bb["lower"] if math.isfinite(bb["lower"]) else c.close * 0.98,
         }
 
+    enable_extreme_rev = bool(cfg.get("enableExtremeReversal", False))
     strategy_map = {
         "HIGH_VOLATILITY": "RISK_LOCKDOWN",
-        "EXTREME_SENTIMENT": "EXTREME_FUNDING_REVERSAL",
+        "EXTREME_SENTIMENT": "EXTREME_FUNDING_REVERSAL" if enable_extreme_rev else "CASH_FLAT",
         "TRENDING": "BREAKOUT_MOMENTUM",
-        "RANGING": "BOLLINGER_RSI_MEAN_REVERSION",
+        "RANGING": "CASH_FLAT",
     }
 
     return {
@@ -415,7 +429,7 @@ def evaluate_regime_latest(
         "size_multiplier": 0.0
         if cur_regime == "HIGH_VOLATILITY"
         else float(cfg.get("extremeSentimentSizeRatio", 0.5))
-        if cur_regime == "EXTREME_SENTIMENT"
+        if (cur_regime == "EXTREME_SENTIMENT" and enable_extreme_rev)
         else 1.0,
         "trigger_reason": trigger_reason,
         "indicators": latest_ind,
@@ -473,7 +487,13 @@ def evaluate_routed_15m_signal(
     prev_micro: Optional[Dict[str, float]],
     cfg: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
-    """Evaluates the active strategy signal on 15m based on the routed market regime."""
+    """
+    Evaluates the upgraded Dynamic Risk-Controlled Trend Router (Ranging CASH/FLAT):
+      - HIGH_VOLATILITY: strictly locked (no new entries).
+      - RANGING: Bollinger+RSI stripped; stays CASH/FLAT unless zero-lag Breakout fires.
+      - EXTREME_SENTIMENT: optional reversal (OFF by default); when OFF, follows core Breakout.
+      - Core Engine: Volume Breakout Momentum with zero-lag macro EMA20 vs EMA50 filter.
+    """
     if not micro or not prev_micro or micro.get("atr14", 0) <= 0:
         return None
 
@@ -483,77 +503,10 @@ def evaluate_routed_15m_signal(
 
     close = micro["close"]
     atr14 = micro["atr14"]
+    macro = regime_snap["indicators"]
+    enable_extreme_rev = bool(cfg.get("enableExtremeReversal", False))
 
-    if regime == "TRENDING":
-        tdir = regime_snap["trend_direction"]
-        vol_mult = float(cfg.get("breakoutVolumeMult", 1.8))
-        if micro["volume_ratio"] < vol_mult:
-            return None
-        stop_dist = max(atr14 * float(cfg.get("breakoutInitialStopAtr", 1.5)), close * 0.004)
-        if tdir == "BULL" and close > micro["prev_high"] and close > micro["open"] and close > micro["ema20"]:
-            return {
-                "side": "LONG",
-                "strategy": "BREAKOUT_MOMENTUM",
-                "entry_price": close,
-                "stop_loss": close - stop_dist,
-                "take_profit": None,
-                "size_multiplier": 1.0,
-                "reason": f"15m放量突破({micro['volume_ratio']:.2f}×均量)，顺大周期多头",
-            }
-        if tdir == "BEAR" and close < micro["prev_low"] and close < micro["open"] and close < micro["ema20"]:
-            return {
-                "side": "SHORT",
-                "strategy": "BREAKOUT_MOMENTUM",
-                "entry_price": close,
-                "stop_loss": close + stop_dist,
-                "take_profit": None,
-                "size_multiplier": 1.0,
-                "reason": f"15m放量跌破({micro['volume_ratio']:.2f}×均量)，顺大周期空头",
-            }
-        return None
-
-    if regime == "RANGING":
-        upper = micro["bb_upper"]
-        middle = micro["bb_middle"]
-        lower = micro["bb_lower"]
-        if upper <= lower:
-            return None
-        stop_dist = max(atr14 * float(cfg.get("rangeStopAtr", 1.5)), close * 0.004)
-        rsi_os = float(cfg.get("rangeRsiOversold", 32.0))
-        rsi_ob = float(cfg.get("rangeRsiOverbought", 68.0))
-        tp_mode = cfg.get("rangeTakeProfitMode", "MID_BAND")
-
-        touched_lower = micro["low"] <= lower * 1.001 or prev_micro["low"] <= prev_micro["bb_lower"] * 1.001
-        if touched_lower and (micro["rsi14"] <= rsi_os or prev_micro["rsi14"] <= rsi_os) and (close >= micro["open"] or close > prev_micro["close"]) and close < middle:
-            target = upper if tp_mode == "OPPOSITE_BAND" else middle
-            if target > close * 1.0025:
-                return {
-                    "side": "LONG",
-                    "strategy": "BOLLINGER_RSI_MEAN_REVERSION",
-                    "entry_price": close,
-                    "stop_loss": min(micro["low"], close) - stop_dist * 0.85,
-                    "take_profit": target,
-                    "size_multiplier": 1.0,
-                    "reason": f"触及布林下轨且RSI={micro['rsi14']:.1f}超卖反抽，目标{'上轨' if tp_mode == 'OPPOSITE_BAND' else '中轨'}",
-                }
-
-        touched_upper = micro["high"] >= upper * 0.999 or prev_micro["high"] >= prev_micro["bb_upper"] * 0.999
-        if touched_upper and (micro["rsi14"] >= rsi_ob or prev_micro["rsi14"] >= rsi_ob) and (close <= micro["open"] or close < prev_micro["close"]) and close > middle:
-            target = lower if tp_mode == "OPPOSITE_BAND" else middle
-            if target < close * 0.9975:
-                return {
-                    "side": "SHORT",
-                    "strategy": "BOLLINGER_RSI_MEAN_REVERSION",
-                    "entry_price": close,
-                    "stop_loss": max(micro["high"], close) + stop_dist * 0.85,
-                    "take_profit": target,
-                    "size_multiplier": 1.0,
-                    "reason": f"触及布林上轨且RSI={micro['rsi14']:.1f}超买回落，目标{'下轨' if tp_mode == 'OPPOSITE_BAND' else '中轨'}",
-                }
-        return None
-
-    if regime == "EXTREME_SENTIMENT":
-        macro = regime_snap["indicators"]
+    if regime == "EXTREME_SENTIMENT" and enable_extreme_rev:
         bias = regime_snap["sentiment_bias"]
         tight_dist = max(atr14 * float(cfg.get("extremeReversalTightStopAtr", 1.1)), close * 0.003)
         size_cap = float(cfg.get("extremeSentimentSizeRatio", 0.5))
@@ -572,7 +525,7 @@ def evaluate_routed_15m_signal(
                     "stop_loss": max(micro["high"], prev_micro["high"]) + tight_dist * 0.65,
                     "take_profit": target,
                     "size_multiplier": size_cap,
-                    "reason": f"极端正费率过热，50%轻仓紧止损做空回归均线",
+                    "reason": "极端正费率过热，50%轻仓紧止损做空回归均线",
                 }
         elif bias == "PANIC_SHORT":
             bounce = (close > micro["open"] and (close > micro["ema9"] or micro["rsi14"] > prev_micro["rsi14"])) or (
@@ -588,8 +541,41 @@ def evaluate_routed_15m_signal(
                     "stop_loss": min(micro["low"], prev_micro["low"]) - tight_dist * 0.65,
                     "take_profit": target,
                     "size_multiplier": size_cap,
-                    "reason": f"极端负费率恐慌，50%轻仓紧止损做多回归均线",
+                    "reason": "极端负费率恐慌，50%轻仓紧止损做多回归均线",
                 }
         return None
 
+    # Core Engine: Zero-Lag Volume Breakout Momentum aligned with macro EMA20 vs EMA50
+    ema20 = float(macro.get("ema20", close))
+    ema50 = float(macro.get("ema50", macro.get("ema60", close)))
+    macro_dir = "BULL" if ema20 > ema50 else ("BEAR" if ema20 < ema50 else regime_snap.get("trend_direction", "NONE"))
+    if macro_dir == "NONE":
+        return None
+
+    vol_mult = float(cfg.get("breakoutVolumeMult", 1.8))
+    if micro["volume_ratio"] < vol_mult:
+        return None
+
+    tf_label = str(cfg.get("signalTimeframe", "15m"))
+    stop_dist = max(atr14 * float(cfg.get("breakoutInitialStopAtr", 1.5)), close * 0.004)
+    if macro_dir == "BULL" and close > micro["prev_high"] and close > micro["open"] and close > micro["ema20"]:
+        return {
+            "side": "LONG",
+            "strategy": "BREAKOUT_MOMENTUM",
+            "entry_price": close,
+            "stop_loss": close - stop_dist,
+            "take_profit": None,
+            "size_multiplier": 1.0,
+            "reason": f"{tf_label}放量突破({micro['volume_ratio']:.2f}×均量)，大周期EMA20>EMA50顺势做多",
+        }
+    if macro_dir == "BEAR" and close < micro["prev_low"] and close < micro["open"] and close < micro["ema20"]:
+        return {
+            "side": "SHORT",
+            "strategy": "BREAKOUT_MOMENTUM",
+            "entry_price": close,
+            "stop_loss": close + stop_dist,
+            "take_profit": None,
+            "size_multiplier": 1.0,
+            "reason": f"{tf_label}放量跌破({micro['volume_ratio']:.2f}×均量)，大周期EMA20<EMA50顺势做空",
+        }
     return None

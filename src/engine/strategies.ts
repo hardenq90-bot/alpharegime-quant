@@ -8,10 +8,11 @@ import type {
 } from './types.ts';
 
 /**
- * Strategy 1 (for TRENDING): 放量突破动量策略 (Volume Breakout Momentum)
- * - Breaks key 20-bar range high/low on 15m
+ * Core Engine Strategy: 放量突破动量策略 (Volume Breakout Momentum)
+ * - Breaks key 20-bar range high/low on active signal timeframe (15m / 30m / 1h)
  * - Volume >= 1.8x 20-bar average volume
- * - Aligned with macro EMA20/EMA60 direction
+ * - Zero-lag macro EMA direction filter: EMA20 > EMA50 allows LONG, EMA20 < EMA50 allows SHORT
+ *   (no longer forced to wait for delayed ADX/debounce TRENDING tag when ignition happens!)
  * - No fixed take-profit target (uses dynamic 1.5R 40% partial TP + BE + 2.0x ATR trailing)
  */
 export function evaluateBreakoutMomentumSignal(
@@ -23,21 +24,21 @@ export function evaluateBreakoutMomentumSignal(
 ): SignalCandidate | null {
   if (!prevMicro || micro.atr14 <= 0) return null;
 
-  // Determine allowed macro direction; fallback to macro EMA20 vs EMA60 for single-strategy baseline
+  // Macro EMA20 vs EMA50 directional filter (fallback to EMA60 if ema50 missing in legacy fixtures)
+  const slowEma = Number.isFinite(macro.ema50) ? (macro.ema50 as number) : macro.ema60;
+  const macroEmaDir: TrendDirection =
+    macro.ema20 > slowEma ? 'BULL' : macro.ema20 < slowEma ? 'BEAR' : 'NONE';
+
+  // Prefer live macro EMA20 vs EMA50 directional filter directly (eliminates lagged hysteresis direction)
   const dir: TrendDirection =
-    trendDirection !== 'NONE'
-      ? trendDirection
-      : macro.ema20 > macro.ema60
-        ? 'BULL'
-        : macro.ema20 < macro.ema60
-          ? 'BEAR'
-          : 'NONE';
+    macroEmaDir !== 'NONE' ? macroEmaDir : trendDirection;
 
   if (dir === 'NONE') return null;
 
   const volConfirmed = micro.volumeRatio >= config.breakoutVolumeMult;
   if (!volConfirmed) return null;
 
+  const tfLabel = config.signalTimeframe || '15m';
   const stopDist = Math.max(micro.atr14 * config.breakoutInitialStopAtr, micro.close * 0.004);
 
   if (dir === 'BULL') {
@@ -53,7 +54,7 @@ export function evaluateBreakoutMomentumSignal(
         stopLoss: micro.close - stopDist,
         takeProfit: null, // Dynamic partial TP + 2.0x ATR trailing, no rigid fixed TP
         sizeMultiplier: 1.0,
-        reason: `15m放量突破前${config.breakoutLookbackBars}根高点 (${micro.prevHigh20.toFixed(2)})，量比 ${micro.volumeRatio.toFixed(2)}× ≥ ${config.breakoutVolumeMult}×，顺大周期多头`,
+        reason: `${tfLabel}放量突破前${config.breakoutLookbackBars}根高点 (${micro.prevHigh20.toFixed(2)})，量比 ${micro.volumeRatio.toFixed(2)}× ≥ ${config.breakoutVolumeMult}×，大周期 EMA20>EMA50 顺势做多`,
       };
     }
   } else if (dir === 'BEAR') {
@@ -69,7 +70,7 @@ export function evaluateBreakoutMomentumSignal(
         stopLoss: micro.close + stopDist,
         takeProfit: null,
         sizeMultiplier: 1.0,
-        reason: `15m放量跌破前${config.breakoutLookbackBars}根低点 (${micro.prevLow20.toFixed(2)})，量比 ${micro.volumeRatio.toFixed(2)}× ≥ ${config.breakoutVolumeMult}×，顺大周期空头`,
+        reason: `${tfLabel}放量跌破前${config.breakoutLookbackBars}根低点 (${micro.prevLow20.toFixed(2)})，量比 ${micro.volumeRatio.toFixed(2)}× ≥ ${config.breakoutVolumeMult}×，大周期 EMA20<EMA50 顺势做空`,
       };
     }
   }

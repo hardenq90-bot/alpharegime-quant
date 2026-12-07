@@ -15,6 +15,7 @@
  */
 
 import { fetchPerpBundleWithFailover } from '../src/engine/binanceFeed.ts';
+import { getSignalGroupSize } from '../src/engine/indicators.ts';
 import {
   buildPaperStateResponse,
   createDefaultPaperDoc,
@@ -43,7 +44,8 @@ async function pushWebhookIfConfigured(
 
   const lower = clean.toLowerCase();
   for (const al of alerts) {
-    const text = `[AlphaRegime 云端托管] ${al.title}\n标的: ${al.symbol} | 级别: ${al.severity}\n${al.message}`;
+    const stratTag = al.strategy_label ?? al.strategy ?? '动态风控趋势路由';
+    const text = `[AlphaRegime 云端托管] ${al.title}\n标的: ${al.symbol} | 触发策略: ${stratTag} | 级别: ${al.severity}\n${al.message}`;
     const payload = lower.includes('oapi.dingtalk.com')
       ? { msgtype: 'text', text: { content: text } }
       : lower.includes('open.feishu.cn') || lower.includes('open.larksuite.com')
@@ -129,7 +131,8 @@ async function main(): Promise<void> {
   const engineCfg = { ...DEFAULT_ENGINE_CONFIG, ...doc.engine_config };
 
   // Step 2: Pull live perpetual futures market data (Binance primary, OKX automatic failover)
-  const barsNeeded = engineCfg.macroTimeframe === '4H' ? 960 : 360;
+  const sigGroupSize = getSignalGroupSize(engineCfg.signalTimeframe);
+  const barsNeeded = Math.max(engineCfg.macroTimeframe === '4H' ? 960 : 360, sigGroupSize * 90);
   const marketBundle = await fetchPerpBundleWithFailover(SYMBOL_POOL, barsNeeded);
   if (marketBundle.syncedCount === 0) {
     throw new Error('Unable to fetch live market klines from both Binance and OKX.');
@@ -203,10 +206,13 @@ async function main(): Promise<void> {
   const finalDoc = pushRes.writtenDoc ?? run.nextDoc;
   const finalState = buildPaperStateResponse(finalDoc);
   const a = finalState.account;
+  const activeCfg = { ...DEFAULT_ENGINE_CONFIG, ...finalDoc.engine_config };
   const elapsedMs = Date.now() - startedAt;
 
   console.log(
     `[Step 3-5] Synced to Supabase successfully in ${elapsedMs}ms!\n` +
+      `  Strategy Mode    : 动态风控趋势路由（震荡空仓版 · 无布林带回归 · EMA20/50直通）\n` +
+      `  Signal / Guard   : signal=${activeCfg.signalTimeframe || '15m'}, macro=${activeCfg.macroTimeframe}, cooldown=${activeCfg.stopLossCooldownBars ?? 3}bars, extreme_reversal=${activeCfg.enableExtremeReversal ? 'ON' : 'OFF'}\n` +
       `  Summary          : ${finalDoc.last_scan_summary}\n` +
       `  Total Equity     : $${a.total_equity.toFixed(2)} (${a.total_return_pct >= 0 ? '+' : ''}${a.total_return_pct.toFixed(2)}%)\n` +
       `  Wallet Balance   : $${a.wallet_balance.toFixed(2)}\n` +
@@ -214,6 +220,7 @@ async function main(): Promise<void> {
       `  Open Positions   : ${finalState.positions.length}/${a.max_concurrent_positions}\n` +
       `  Scan Count       : ${run.prevScanCount} -> ${run.nextScanCount} (persisted to Supabase)\n` +
       `  Trades Executed  : opened=${run.cycle.opened}, partial_1.5R=${run.cycle.partialClosed}, closed=${run.cycle.closed}, total_history=${finalState.stats.total_trades}\n` +
+      `  Risk Blocks      : high_vol_blocked=${run.cycle.highVolBlocked}, cooldown_blocked=${run.cycle.cooldownBlocked}\n` +
       `  Updated At (UTC) : ${new Date(finalDoc.updated_at).toISOString()}`
   );
 }

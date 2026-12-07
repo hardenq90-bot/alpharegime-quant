@@ -1,7 +1,7 @@
 import React from 'react';
 import { CloudUpload, RotateCcw, Shield, SlidersHorizontal, X } from 'lucide-react';
 import { DEFAULT_ENGINE_CONFIG } from '../engine/types.ts';
-import type { EngineConfig, MacroTimeframe, RangeTakeProfitMode } from '../engine/types.ts';
+import type { EngineConfig, MacroTimeframe, SignalTimeframe } from '../engine/types.ts';
 
 interface ParameterPanelProps {
   config: EngineConfig;
@@ -165,6 +165,30 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
             </div>
           </div>
 
+          {/* Signal Timeframe Switcher (15m / 30m / 1h) */}
+          <div className="flex items-center justify-between">
+            <div>
+              <span className="text-xs font-medium text-slate-200 block">信号执行周期</span>
+              <span className="text-[10px] text-slate-500">切至 30m/1h 可降低磨损对比回测</span>
+            </div>
+            <div className="flex items-center bg-slate-900 p-0.5 rounded-md border border-slate-800">
+              {(['15m', '30m', '1h'] as SignalTimeframe[]).map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  onClick={() => update('signalTimeframe', tf)}
+                  className={`px-2 py-1 rounded text-xs font-mono-num font-semibold cursor-pointer ${
+                    (config.signalTimeframe || '15m') === tf
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <SliderField
             label="单根 K 线振幅熔断倍数"
             hint="P1 高危波动零延迟触发: Range > N × ATR(14)"
@@ -277,19 +301,19 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
           />
 
           <SliderField
-            label="极端情绪单笔仓位上限"
-            hint="极端费率反转策略自动降仓比例"
-            value={config.extremeSentimentSizeRatio * 100}
-            min={20}
-            max={100}
-            step={5}
-            display={`${(config.extremeSentimentSizeRatio * 100).toFixed(0)}%`}
-            onChange={(v) => update('extremeSentimentSizeRatio', v / 100)}
+            label="单币种止损冷却期 (Cooldown)"
+            hint="同一交易对止损后 N 根信号 K 线内不再重复开单，防假突破打损"
+            value={config.stopLossCooldownBars ?? 3}
+            min={0}
+            max={10}
+            step={1}
+            display={`${config.stopLossCooldownBars ?? 3} 根 ${config.signalTimeframe || '15m'}`}
+            onChange={(v) => update('stopLossCooldownBars', Math.round(v))}
           />
 
           <SliderField
             label="趋势突破放量倍数"
-            hint="15m 突破 K 线成交量 ≥ N 倍 20 均量"
+            hint={`${config.signalTimeframe || '15m'} 突破 K 线成交量 ≥ N 倍 20 均量（大周期 EMA20/50 零滞后直通）`}
             value={config.breakoutVolumeMult}
             min={1.2}
             max={3.0}
@@ -309,29 +333,56 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
             onChange={(v) => update('breakoutTrailingAtr', v)}
           />
 
-          {/* Range Fixed Take Profit Target Mode */}
-          <div className="space-y-1.5">
-            <div className="text-xs font-medium text-slate-200">宽幅震荡固定止盈目标</div>
-            <div className="grid grid-cols-2 gap-1.5">
-              {(
-                [
-                  { id: 'MID_BAND', label: '布林带中轨' },
-                  { id: 'OPPOSITE_BAND', label: '布林带对侧轨' },
-                ] as Array<{ id: RangeTakeProfitMode; label: string }>
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  onClick={() => update('rangeTakeProfitMode', opt.id)}
-                  className={`py-1.5 px-2 rounded-md text-xs font-medium border cursor-pointer transition-colors ${
-                    config.rangeTakeProfitMode === opt.id
-                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                      : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+          {/* Optional Extreme Funding Reversal Switch (Default OFF) */}
+          <div className="p-2.5 rounded-lg bg-slate-900/75 border border-slate-800 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-medium text-slate-200">
+                  极端费率反转策略 (可选)
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  默认关闭，开启后在极端情绪态以轻仓逆势反转
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(config.enableExtremeReversal)}
+                onClick={() => update('enableExtremeReversal', !config.enableExtremeReversal)}
+                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer shrink-0 ${
+                  config.enableExtremeReversal ? 'bg-purple-500' : 'bg-slate-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                    config.enableExtremeReversal ? 'translate-x-4.5' : 'translate-x-1'
                   }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+                />
+              </button>
             </div>
+
+            {config.enableExtremeReversal && (
+              <SliderField
+                label="极端情绪单笔仓位上限"
+                hint="极端费率反转策略自动降仓比例"
+                value={config.extremeSentimentSizeRatio * 100}
+                min={20}
+                max={100}
+                step={5}
+                display={`${(config.extremeSentimentSizeRatio * 100).toFixed(0)}%`}
+                onChange={(v) => update('extremeSentimentSizeRatio', v / 100)}
+              />
+            )}
+          </div>
+
+          {/* Ranging Mode Policy Notice */}
+          <div className="p-2.5 rounded-lg bg-amber-500/5 border border-amber-500/25 text-[11px] space-y-1">
+            <div className="font-semibold text-amber-300">
+              宽幅震荡动作：空仓观望 (CASH / FLAT)
+            </div>
+            <p className="text-slate-400 leading-relaxed">
+              已剥离布林带+RSI均值回归，震荡期不逆势开单；非高危波动下触发强放量突破且满足大周期 EMA20/50 方向过滤时零滞后直通开仓。
+            </p>
           </div>
         </section>
 

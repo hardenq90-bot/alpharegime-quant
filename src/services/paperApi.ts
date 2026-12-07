@@ -123,6 +123,8 @@ export interface PaperAlert {
   event_type: string;
   severity: 'INFO' | 'SUCCESS' | 'WARNING' | 'CRITICAL' | string;
   symbol: string;
+  strategy?: string;
+  strategy_label?: string;
   title: string;
   message: string;
   webhook_status: string;

@@ -43,11 +43,93 @@ interface PaperTradingViewProps {
 }
 
 const STRATEGY_CN: Record<string, string> = {
-  BREAKOUT_MOMENTUM: '放量突破动量',
-  BOLLINGER_RSI_MEAN_REVERSION: '布林带+RSI回归',
-  EXTREME_FUNDING_REVERSAL: '极端费率反转',
-  RISK_LOCKDOWN: '高危锁仓风控',
+  BREAKOUT_MOMENTUM: '放量突破动量 (EMA20/50)',
+  CASH_FLAT: '震荡空仓观望',
+  BOLLINGER_RSI_MEAN_REVERSION: '布林带+RSI回归 (历史)',
+  EXTREME_FUNDING_REVERSAL: '极端费率反转 (可选50%仓)',
+  RISK_LOCKDOWN: '高危波动风控熔断',
+  STOP_LOSS_COOLDOWN: '止损冷却期防打损',
+  SYSTEM_CONTROL: '系统控制',
 };
+
+function resolveAlertStrategyBadge(
+  al: {
+    strategy?: string;
+    strategy_label?: string;
+    event_type: string;
+    symbol: string;
+    created_at: number;
+    title: string;
+    message: string;
+  },
+  positions: Array<{ symbol: string; origin_strategy: string; opened_at: number }>,
+  trades: Array<{ symbol: string; strategy: string; opened_at: number; closed_at: number }>
+): { label: string; cls: string } {
+  const matchedPos =
+    !al.strategy && al.symbol
+      ? positions.find((p) => p.symbol === al.symbol)
+      : undefined;
+  const matchedTrade =
+    !al.strategy && !matchedPos && al.symbol
+      ? trades.find((t) => t.symbol === al.symbol)
+      : undefined;
+
+  const code =
+    al.strategy ??
+    (al.event_type === 'RISK_HIGH_VOL_TIGHTEN' ||
+    al.event_type === 'RISK_HIGH_VOL_BLOCKED' ||
+    al.event_type === 'RISK_DAILY_LOSS_LOCK'
+      ? 'RISK_LOCKDOWN'
+      : al.event_type === 'RISK_COOLDOWN_BLOCKED'
+        ? 'STOP_LOSS_COOLDOWN'
+        : al.event_type === 'AUTO_TOGGLE' ||
+            al.event_type === 'ACCOUNT_RESET' ||
+            al.event_type === 'TEST_NOTIFICATION'
+          ? 'SYSTEM_CONTROL'
+          : matchedPos?.origin_strategy ??
+            matchedTrade?.strategy ??
+            (al.title.includes('放量突破') || al.message.includes('放量突破')
+              ? 'BREAKOUT_MOMENTUM'
+              : al.title.includes('布林') || al.message.includes('布林')
+                ? 'BOLLINGER_RSI_MEAN_REVERSION'
+                : al.title.includes('极端') || al.message.includes('极端费率')
+                  ? 'EXTREME_FUNDING_REVERSAL'
+                  : 'DYNAMIC_ROUTER'));
+
+  const label =
+    al.strategy_label ??
+    STRATEGY_CN[code] ??
+    (code === 'DYNAMIC_ROUTER' ? '动态风控趋势路由' : code);
+
+  if (code === 'BREAKOUT_MOMENTUM') {
+    return {
+      label,
+      cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+    };
+  }
+  if (code === 'RISK_LOCKDOWN') {
+    return {
+      label,
+      cls: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+    };
+  }
+  if (code === 'STOP_LOSS_COOLDOWN' || code === 'BOLLINGER_RSI_MEAN_REVERSION') {
+    return {
+      label,
+      cls: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+    };
+  }
+  if (code === 'EXTREME_FUNDING_REVERSAL') {
+    return {
+      label,
+      cls: 'bg-purple-500/15 text-purple-300 border-purple-500/35',
+    };
+  }
+  return {
+    label,
+    cls: 'bg-slate-800 text-slate-300 border-slate-700',
+  };
+}
 
 function fmtTime(ts: number): string {
   return new Date(ts).toISOString().slice(5, 19).replace('T', ' ');
@@ -1058,13 +1140,14 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 max-h-[210px] overflow-y-auto">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 max-h-[260px] overflow-y-auto">
           {alerts.length === 0 ? (
             <div className="col-span-full text-xs text-slate-500 py-4 text-center">
               暂无提醒记录
             </div>
           ) : (
             alerts.slice(0, 15).map((al) => {
+              const stratBadge = resolveAlertStrategyBadge(al, positions, trades);
               const icon =
                 al.severity === 'CRITICAL' ? (
                   <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
@@ -1076,7 +1159,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
               return (
                 <div
                   key={al.id}
-                  className="p-2.5 rounded-lg bg-[#090d14] border border-slate-800/90 space-y-1 text-[11px]"
+                  className="p-2.5 rounded-lg bg-[#090d14] border border-slate-800/90 space-y-1.5 text-[11px]"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 font-semibold text-slate-200 truncate">
@@ -1087,7 +1170,19 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                       {fmtTime(al.created_at).slice(6)}
                     </span>
                   </div>
-                  <p className="text-slate-400 leading-snug line-clamp-2">{al.message}</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold border ${stratBadge.cls}`}
+                    >
+                      触发策略：{stratBadge.label}
+                    </span>
+                    {al.symbol && al.symbol !== 'SYSTEM' && al.symbol !== 'ACCOUNT' && (
+                      <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-900 text-cyan-300 border border-slate-800">
+                        {al.symbol}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-slate-400 leading-snug line-clamp-3">{al.message}</p>
                 </div>
               );
             })

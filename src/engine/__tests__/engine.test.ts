@@ -31,6 +31,7 @@ import {
   closePaperPosition,
   createDefaultPaperDoc,
   openPaperPosition,
+  runLocalPaperScanCycle,
 } from '../localPaperEngine.ts';
 import {
   evaluateAntiOverwriteGuard,
@@ -171,7 +172,8 @@ test('Regime Detector: Priority 1 HIGH_VOLATILITY triggers with zero delay over 
 });
 
 test('Regime Detector: Priority 2 EXTREME_SENTIMENT requires |funding| > 0.05% AND (RSI extreme or divergence)', () => {
-  const cfg: EngineConfig = { ...DEFAULT_ENGINE_CONFIG };
+  const cfgDefault: EngineConfig = { ...DEFAULT_ENGINE_CONFIG };
+  const cfgReversalOn: EngineConfig = { ...DEFAULT_ENGINE_CONFIG, enableExtremeReversal: true };
   const state = createInitialRegimeState();
 
   // Funding extreme alone with neutral RSI and no divergence -> NOT extreme sentiment
@@ -181,8 +183,9 @@ test('Regime Detector: Priority 2 EXTREME_SENTIMENT requires |funding| > 0.05% A
     rsiDivergence: 'NONE',
     adx14: 15,
   });
-  const snapNeutral = evaluateRegimeBar('BTCUSDT', '1H', noRsiExtreme, state, cfg);
+  const snapNeutral = evaluateRegimeBar('BTCUSDT', '1H', noRsiExtreme, state, cfgReversalOn);
   assert.equal(snapNeutral.regime, 'RANGING');
+  assert.equal(snapNeutral.activeStrategy, 'CASH_FLAT');
 
   // Funding extreme + RSI > 75 -> EXTREME_SENTIMENT (overrides strong ADX trend!)
   const overheated = makeMacroIndicator({
@@ -190,11 +193,19 @@ test('Regime Detector: Priority 2 EXTREME_SENTIMENT requires |funding| > 0.05% A
     rsi14: 78,
     adx14: 34,
     ema20: 105,
+    ema50: 101,
     ema60: 100,
     emaSpreadPct: 0.05,
     close: 106,
   });
-  const snapExtreme = evaluateRegimeBar('BTCUSDT', '1H', overheated, state, cfg);
+  // Default: enableExtremeReversal is OFF -> stays CASH_FLAT (no automatic reversal)
+  const snapExtremeOff = evaluateRegimeBar('BTCUSDT', '1H', overheated, state, cfgDefault);
+  assert.equal(snapExtremeOff.regime, 'EXTREME_SENTIMENT');
+  assert.equal(snapExtremeOff.activeStrategy, 'CASH_FLAT');
+  assert.equal(snapExtremeOff.positionSizeMultiplier, 1.0);
+
+  // When manually enabled: routes to EXTREME_FUNDING_REVERSAL with 50% size cap
+  const snapExtreme = evaluateRegimeBar('BTCUSDT', '1H', overheated, state, cfgReversalOn);
   assert.equal(snapExtreme.regime, 'EXTREME_SENTIMENT');
   assert.equal(snapExtreme.activeStrategy, 'EXTREME_FUNDING_REVERSAL');
   assert.equal(snapExtreme.sentimentBias, 'OVERHEATED_LONG');
@@ -206,7 +217,7 @@ test('Regime Detector: Priority 2 EXTREME_SENTIMENT requires |funding| > 0.05% A
     rsi14: 35,
     rsiDivergence: 'BULLISH',
   });
-  const snapDiv = evaluateRegimeBar('BTCUSDT', '1H', divBottom, state, cfg);
+  const snapDiv = evaluateRegimeBar('BTCUSDT', '1H', divBottom, state, cfgReversalOn);
   assert.equal(snapDiv.regime, 'EXTREME_SENTIMENT');
   assert.equal(snapDiv.sentimentBias, 'PANIC_SHORT');
 });
@@ -259,7 +270,7 @@ test('Regime Detector: Priority 3 TRENDING requires 2-bar debounce and stays unt
     cfg
   );
   assert.equal(s4.regime, 'RANGING');
-  assert.equal(s4.activeStrategy, 'BOLLINGER_RSI_MEAN_REVERSION');
+  assert.equal(s4.activeStrategy, 'CASH_FLAT');
 });
 
 test('Strategy Router: Breakout 1.5R partial TP (40% + BE + 2.0xATR trail), Old Position Protection, High-Vol 1.0xATR tighten', () => {
@@ -374,7 +385,7 @@ test('Strategy Router: Breakout 1.5R partial TP (40% + BE + 2.0xATR trail), Old 
   const highVolSnap = evaluateRegimeBar(
     'BTCUSDT',
     '1H',
-    makeMacroIndicator({ barRangeAtrMult: 3.6 }),
+    makeMacroIndicator({ barRangeAtrMult: 3.6, ema20: 104, ema50: 101, ema60: 100 }),
     rangeSnap.state,
     cfg
   );
@@ -428,8 +439,9 @@ test('Strategy Router: Breakout 1.5R partial TP (40% + BE + 2.0xATR trail), Old 
   assert.equal(blockedStep.countersDelta.highVolBlockedSignals, 1);
 });
 
-test('Strategy Router: Extreme Sentiment enforces 50% size cap & 8H Funding settlement applies', () => {
-  const cfg: EngineConfig = { ...DEFAULT_ENGINE_CONFIG, slippageRate: 0, takerFeeRate: 0.0004 };
+test('Strategy Router: Extreme Sentiment optional switch (OFF by default; 50% size cap & 8H Funding when ON)', () => {
+  const cfgDefault: EngineConfig = { ...DEFAULT_ENGINE_CONFIG, slippageRate: 0, takerFeeRate: 0.0004 };
+  const cfg: EngineConfig = { ...cfgDefault, enableExtremeReversal: true };
   const extSnap = evaluateRegimeBar(
     'DOGEUSDT',
     '1H',
@@ -437,6 +449,7 @@ test('Strategy Router: Extreme Sentiment enforces 50% size cap & 8H Funding sett
       fundingRate: 0.001, // +0.10%
       rsi14: 80,
       ema20: 95,
+      ema50: 96,
       close: 102,
     }),
     createInitialRegimeState(),
@@ -465,7 +478,23 @@ test('Strategy Router: Extreme Sentiment enforces 50% size cap & 8H Funding sett
     ema60: 97,
     rsi14: 69,
     atr14: 1.0,
+    volumeRatio: 1.0, // Not a volume breakout
   });
+
+  // With default config (enableExtremeReversal = false), no reversal trade opens
+  const stepOff = processRouterBar({
+    symbol: 'DOGEUSDT',
+    bar,
+    micro,
+    prevMicro,
+    regimeSnap: extSnap,
+    position: null,
+    equity: 100_000,
+    config: cfgDefault,
+    mode: 'DYNAMIC_ROUTER',
+    tradeSeq: 1,
+  });
+  assert.equal(stepOff.position, null, 'Extreme reversal must stay OFF by default');
 
   const stepOpen = processRouterBar({
     symbol: 'DOGEUSDT',
@@ -556,9 +585,15 @@ test('Backtest Comparison & Multi-Symbol Simulation: exercises all 4 regimes and
   console.log('\n=== Backtest Comparison Sanity Check (4-Pair Portfolio, 25 Days) ===');
   for (const m of [dyn, brk, rng, ext]) {
     console.log(
-      `${m.mode.padEnd(24)} | Ret: ${m.totalReturnPct.toFixed(2).padStart(7)}% | Win: ${m.winRatePct.toFixed(1).padStart(5)}% | P/L: ${m.profitLossRatio.toFixed(2).padStart(5)} | Sharpe: ${m.sharpeRatio.toFixed(2).padStart(6)} | MaxDD: ${m.maxDrawdownPct.toFixed(2).padStart(5)}% | Trades: ${String(m.totalTrades).padStart(3)} | Fees: $${m.totalFees.toFixed(0)} | Slip: $${m.totalSlippage.toFixed(0)} | Fund: $${m.totalFundingPnl.toFixed(0)} | PartialTP: ${m.partialTpTriggerCount} | HVBlk: ${m.highVolBlockedSignals} | Protect: ${m.oldPositionProtectedCount}`
+      `${m.mode.padEnd(24)} | Ret: ${m.totalReturnPct.toFixed(2).padStart(7)}% | Win: ${m.winRatePct.toFixed(1).padStart(5)}% | P/L: ${m.profitLossRatio.toFixed(2).padStart(5)} | Sharpe: ${m.sharpeRatio.toFixed(2).padStart(6)} | MaxDD: ${m.maxDrawdownPct.toFixed(2).padStart(5)}% | Trades: ${String(m.totalTrades).padStart(3)} | Fees: $${m.totalFees.toFixed(0)} | Slip: $${m.totalSlippage.toFixed(0)} | Fund: $${m.totalFundingPnl.toFixed(0)} | PartialTP: ${m.partialTpTriggerCount} | HVBlk: ${m.highVolBlockedSignals} | CoolBlk: ${m.cooldownBlockedSignals} | Protect: ${m.oldPositionProtectedCount}`
     );
   }
+  assert.ok(
+    bundle.results.DYNAMIC_ROUTER.trades.every(
+      (t) => t.originStrategy !== 'BOLLINGER_RSI_MEAN_REVERSION'
+    ),
+    'DYNAMIC_ROUTER must never execute stripped Bollinger+RSI trades'
+  );
 });
 
 test('CSV/JSON Custom Importer & Exporter + Grid Optimizer', () => {
@@ -840,4 +875,270 @@ test('Supabase Sync Protection: Rule 1 Hydration Lock, Rule 2 Anti-Overwrite Gua
   assert.equal(cloudDoc.trades.length, 0);
   assert.equal(cloudDoc.scan_count, 0);
   assert.ok((cloudDoc.reset_epoch ?? 0) > prevResetEpoch, 'Confirmed reset must strictly advance reset_epoch');
+});
+
+test('Upgraded Strategy Router: Ranging CASH/FLAT, Zero-Lag EMA20/50 Breakout, 3-Bar Cooldown & 30m/1h Timeframes', () => {
+  const cfg: EngineConfig = { ...DEFAULT_ENGINE_CONFIG, stopLossCooldownBars: 3 };
+
+  // 1. RANGING regime with classic Bollinger lower-band + RSI oversold (no volume breakout) -> MUST stay CASH/FLAT!
+  const rangingSnap = evaluateRegimeBar(
+    'BTCUSDT',
+    '1H',
+    makeMacroIndicator({ adx14: 15, ema20: 102, ema50: 100, ema60: 99.5, close: 101 }),
+    createInitialRegimeState(),
+    cfg
+  );
+  assert.equal(rangingSnap.regime, 'RANGING');
+  assert.equal(rangingSnap.activeStrategy, 'CASH_FLAT');
+
+  const bbOversoldPrev = makeMicroIndicator({
+    low: 97.8,
+    close: 98.1,
+    rsi14: 26,
+    bollinger: { upper: 102, middle: 100, lower: 98, stdDev: 1, bandwidth: 0.04, percentB: 0.02 },
+  });
+  const bbOversoldBar: Candle = {
+    timestamp: Date.UTC(2026, 11, 2, 1, 0, 0),
+    open: 98.0,
+    high: 98.8,
+    low: 97.9,
+    close: 98.6,
+    volume: 550,
+    fundingRate: 0.0001,
+    openInterest: 1e9,
+  };
+  const bbOversoldMicro = makeMicroIndicator({
+    timestamp: bbOversoldBar.timestamp,
+    open: bbOversoldBar.open,
+    high: bbOversoldBar.high,
+    low: bbOversoldBar.low,
+    close: bbOversoldBar.close,
+    rsi14: 29,
+    volumeRatio: 1.1,
+    prevHigh20: 101.5,
+    bollinger: { upper: 102, middle: 100, lower: 98, stdDev: 1, bandwidth: 0.04, percentB: 0.15 },
+  });
+
+  const cashStep = processRouterBar({
+    symbol: 'BTCUSDT',
+    bar: bbOversoldBar,
+    micro: bbOversoldMicro,
+    prevMicro: bbOversoldPrev,
+    regimeSnap: rangingSnap,
+    position: null,
+    equity: 100_000,
+    config: cfg,
+    mode: 'DYNAMIC_ROUTER',
+    tradeSeq: 1,
+  });
+  assert.equal(cashStep.position, null, 'RANGING without volume breakout must stay CASH/FLAT (no Bollinger+RSI entry)');
+
+  // 2. Zero-Lag Breakout Ignition: STILL in RANGING (before ADX/debounce switches to TRENDING),
+  //    strong volume breakout + macro EMA20 > EMA50 MUST allow immediate LONG entry!
+  const breakoutBar: Candle = {
+    timestamp: Date.UTC(2026, 11, 2, 1, 15, 0),
+    open: 100.4,
+    high: 102.0,
+    low: 100.3,
+    close: 101.8,
+    volume: 1400,
+    fundingRate: 0.0001,
+    openInterest: 1e9,
+  };
+  const breakoutMicro = makeMicroIndicator({
+    timestamp: breakoutBar.timestamp,
+    open: breakoutBar.open,
+    high: breakoutBar.high,
+    low: breakoutBar.low,
+    close: breakoutBar.close,
+    atr14: 1.0,
+    ema20: 100.2,
+    prevHigh20: 101.0,
+    volumeRatio: 2.2,
+  });
+
+  const zeroLagStep = processRouterBar({
+    symbol: 'BTCUSDT',
+    bar: breakoutBar,
+    micro: breakoutMicro,
+    prevMicro: bbOversoldMicro,
+    regimeSnap: rangingSnap, // Still RANGING, NOT TRENDING yet!
+    position: null,
+    equity: 100_000,
+    config: cfg,
+    mode: 'DYNAMIC_ROUTER',
+    tradeSeq: 1,
+  });
+  assert.ok(zeroLagStep.position, 'Zero-lag breakout must open directly when non-HighVol and EMA20 > EMA50');
+  assert.equal(zeroLagStep.position.side, 'LONG');
+  assert.equal(zeroLagStep.position.originStrategy, 'BREAKOUT_MOMENTUM');
+
+  // 3. Stop-Loss triggers cooldown, and next breakout during cooldown is strictly blocked!
+  const stopBar: Candle = {
+    timestamp: Date.UTC(2026, 11, 2, 1, 30, 0),
+    open: 101.5,
+    high: 101.6,
+    low: zeroLagStep.position.currentStopLoss - 0.5,
+    close: zeroLagStep.position.currentStopLoss - 0.3,
+    volume: 1200,
+    fundingRate: 0.0001,
+    openInterest: 1e9,
+  };
+  const stopStep = processRouterBar({
+    symbol: 'BTCUSDT',
+    bar: stopBar,
+    micro: makeMicroIndicator({ timestamp: stopBar.timestamp, close: stopBar.close, atr14: 1.0 }),
+    prevMicro: breakoutMicro,
+    regimeSnap: rangingSnap,
+    position: zeroLagStep.position,
+    equity: zeroLagStep.equity,
+    config: cfg,
+    mode: 'DYNAMIC_ROUTER',
+    tradeSeq: 1,
+  });
+  assert.equal(stopStep.position, null);
+  assert.ok(stopStep.closedTrade);
+  assert.equal(stopStep.triggeredStopLossCooldown, true, 'Initial stop-loss must trigger 3-bar cooldown');
+
+  const blockedCooldownStep = processRouterBar({
+    symbol: 'BTCUSDT',
+    bar: breakoutBar,
+    micro: breakoutMicro,
+    prevMicro: bbOversoldMicro,
+    regimeSnap: rangingSnap,
+    position: null,
+    equity: stopStep.equity,
+    config: cfg,
+    mode: 'DYNAMIC_ROUTER',
+    tradeSeq: 2,
+    cooldownBarsRemaining: 3,
+  });
+  assert.equal(blockedCooldownStep.position, null, 'Re-entry during 3-bar stop-loss cooldown must be blocked');
+  assert.equal(blockedCooldownStep.countersDelta.cooldownBlockedSignals, 1);
+
+  // 4. Signal timeframe switching (15m vs 30m vs 1h) produces aggregated bars & valid backtest metrics
+  const sampleDs = SYMBOL_POOL.slice(0, 2).map((p) => ({
+    symbol: p.symbol,
+    candles15m: generateMultiRegimeSeries(p, 2400),
+  }));
+  const res15m = runBacktestComparison(sampleDs, { ...cfg, signalTimeframe: '15m' });
+  const res30m = runBacktestComparison(sampleDs, { ...cfg, signalTimeframe: '30m' });
+  const res1h = runBacktestComparison(sampleDs, { ...cfg, signalTimeframe: '1h' });
+
+  assert.equal(res15m.signalTimeframe, '15m');
+  assert.equal(res30m.signalTimeframe, '30m');
+  assert.equal(res1h.signalTimeframe, '1h');
+  assert.ok(res30m.signalBarsCount < res15m.signalBarsCount, '30m should aggregate ~half as many signal bars as 15m');
+  assert.ok(res1h.signalBarsCount < res30m.signalBarsCount, '1h should aggregate ~half as many signal bars as 30m');
+  assert.equal(res15m.results.DYNAMIC_ROUTER.label, '动态风控趋势路由（震荡空仓版）');
+
+  // 5. Verify Cloud Runner / Paper Scanner (runLocalPaperScanCycle) parity:
+  //    - Zero-lag breakout entry records strategy & strategy_label in Audit Feed alerts
+  //    - Stop-loss triggers 3-bar symbol_cooldown_until & emits RISK_COOLDOWN_BLOCKED audit alert
+  const baseTs = Date.UTC(2026, 11, 3, 0, 0, 0);
+  const flatCandles: Candle[] = [];
+  for (let i = 0; i < 80; i++) {
+    const p = 100 + (i % 2 === 0 ? 0.1 : -0.1);
+    flatCandles.push({
+      timestamp: baseTs + i * 15 * 60 * 1000,
+      open: p,
+      high: p + 0.3,
+      low: p - 0.3,
+      close: p,
+      volume: 500,
+      fundingRate: 0.0001,
+      openInterest: 1e9,
+    });
+  }
+  // Append a strong volume breakout bar (close 103 > prevHigh ~100.4, volume 1800 = 3.6x avg)
+  const breakoutCandle: Candle = {
+    timestamp: baseTs + 80 * 15 * 60 * 1000,
+    open: 100.2,
+    high: 103.5,
+    low: 100.1,
+    close: 103.0,
+    volume: 1800,
+    fundingRate: 0.0001,
+    openInterest: 1e9,
+  };
+  const breakoutFeedCandles = [...flatCandles, breakoutCandle];
+
+  const paperDoc0 = createDefaultPaperDoc(10000, cfg, 'cloud-test', baseTs);
+  // Active RANGING regime with macro EMA20 > EMA50 -> zero-lag breakout should open directly!
+  const scanOpen = runLocalPaperScanCycle(
+    paperDoc0,
+    [
+      {
+        symbol: 'BTCUSDT',
+        markPrice: 103.0,
+        candles15m: breakoutFeedCandles,
+        activeRegime: rangingSnap,
+      },
+    ],
+    cfg,
+    breakoutCandle.timestamp
+  );
+  assert.equal(scanOpen.opened, 1, 'Cloud paper scanner must open zero-lag breakout under RANGING when EMA20 > EMA50');
+  const openAlert = scanOpen.doc.alerts.find((a) => a.event_type === 'AUTO_OPEN');
+  assert.ok(openAlert, 'Auto-open must emit audit alert');
+  assert.equal(openAlert.strategy, 'BREAKOUT_MOMENTUM');
+  assert.ok((openAlert.strategy_label ?? '').includes('放量突破动量'));
+
+  // Trigger initial stop-loss -> sets 3-bar cooldown (45m on 15m) & emits strategy-labeled close alert
+  const posSl = scanOpen.doc.positions[0].current_stop_loss;
+  const slTs = breakoutCandle.timestamp + 15 * 60 * 1000;
+  const slFeedCandles = [
+    ...breakoutFeedCandles,
+    {
+      timestamp: slTs,
+      open: 102.5,
+      high: 102.6,
+      low: posSl - 0.5,
+      close: posSl - 0.4,
+      volume: 600,
+      fundingRate: 0.0001,
+      openInterest: 1e9,
+    },
+  ];
+  const scanStop = runLocalPaperScanCycle(
+    scanOpen.doc,
+    [
+      {
+        symbol: 'BTCUSDT',
+        markPrice: posSl - 0.4,
+        candles15m: slFeedCandles,
+        activeRegime: rangingSnap,
+      },
+    ],
+    cfg,
+    slTs
+  );
+  assert.equal(scanStop.closed, 1);
+  assert.ok(
+    (scanStop.doc.symbol_cooldown_until?.BTCUSDT ?? 0) === slTs + 3 * 15 * 60 * 1000,
+    'Stop-loss must record exact 3-bar cooldown timestamp'
+  );
+  const closeAlert = scanStop.doc.alerts.find((a) => a.event_type === 'AUTO_CLOSE');
+  assert.equal(closeAlert?.strategy, 'BREAKOUT_MOMENTUM');
+
+  // Re-test breakout 1 bar later (still inside 3-bar cooldown) -> MUST be blocked with audit alert!
+  const retryTs = slTs + 15 * 60 * 1000;
+  const scanBlocked = runLocalPaperScanCycle(
+    scanStop.doc,
+    [
+      {
+        symbol: 'BTCUSDT',
+        markPrice: 103.0,
+        candles15m: breakoutFeedCandles,
+        activeRegime: rangingSnap,
+      },
+    ],
+    cfg,
+    retryTs
+  );
+  assert.equal(scanBlocked.opened, 0, 'Breakout during 3-bar stop-loss cooldown must be blocked');
+  assert.equal(scanBlocked.cooldownBlocked, 1);
+  const coolAlert = scanBlocked.doc.alerts.find((a) => a.event_type === 'RISK_COOLDOWN_BLOCKED');
+  assert.equal(coolAlert?.strategy, 'STOP_LOSS_COOLDOWN');
+  assert.ok((coolAlert?.strategy_label ?? '').includes('止损冷却'));
 });

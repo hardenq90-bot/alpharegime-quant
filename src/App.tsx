@@ -5,6 +5,7 @@ import type { DataSourceMode, LiveFeedStatus } from './engine/binanceFeed.ts';
 import {
   aggregateCandles,
   computeMicroIndicatorsSeries,
+  getSignalGroupSize,
 } from './engine/indicators.ts';
 import {
   buildPaperStateResponse,
@@ -80,7 +81,9 @@ function evaluateSymbolLiveState(
   const events = [...existingEvents];
 
   if (runInitialWarmupRouter && candles15m.length > 160) {
-    const microSeries = computeMicroIndicatorsSeries(candles15m, config.breakoutLookbackBars);
+    const sigGroupSize = getSignalGroupSize(config.signalTimeframe);
+    const signalCandles = aggregateCandles(candles15m, sigGroupSize);
+    const microSeries = computeMicroIndicatorsSeries(signalCandles, config.breakoutLookbackBars);
     const groupSize: 4 | 16 = config.macroTimeframe === '4H' ? 16 : 4;
     const bucketMs = groupSize * 15 * 60 * 1000;
     const macroSnaps = config.macroTimeframe === '4H' ? res4h.snapshots : res1h.snapshots;
@@ -90,9 +93,10 @@ function evaluateSymbolLiveState(
 
     let eq = config.initialCapital / SYMBOL_POOL.length;
     let seq = 1;
-    const startIdx = candles15m.length - 120;
-    for (let i = startIdx; i < candles15m.length; i++) {
-      const bar = candles15m[i];
+    let cooldownRemaining = 0;
+    const startIdx = Math.max(25, signalCandles.length - Math.max(30, Math.round(120 / sigGroupSize)));
+    for (let i = startIdx; i < signalCandles.length; i++) {
+      const bar = signalCandles[i];
       const bucketTs = Math.floor(bar.timestamp / bucketMs) * bucketMs;
       const mIdx = Math.max(0, (bucketToIdx.get(bucketTs) ?? 1) - 1);
       const snap = macroSnaps[mIdx] ?? activeRegime;
@@ -107,10 +111,15 @@ function evaluateSymbolLiveState(
         config,
         mode: 'DYNAMIC_ROUTER',
         tradeSeq: seq,
+        cooldownBarsRemaining: cooldownRemaining,
       });
       if (!position && step.position) seq++;
       position = step.position;
       eq = step.equity;
+      if (cooldownRemaining > 0) cooldownRemaining--;
+      if (step.triggeredStopLossCooldown) {
+        cooldownRemaining = Math.max(0, Math.round(config.stopLossCooldownBars));
+      }
       if (step.closedTrade) closedTrades.push(step.closedTrade);
       if (step.events.length > 0) events.push(...step.events);
     }
@@ -153,7 +162,7 @@ function buildSimulatedScannerStates(config: EngineConfig): SymbolLiveState[] {
 async function dispatchBrowserWebhook(url: string, alert: PaperAlert): Promise<void> {
   const clean = url.trim();
   if (!clean) return;
-  const text = `[AlphaRegime 模拟盘] ${alert.title}\n标的: ${alert.symbol} | 级别: ${alert.severity}\n${alert.message}`;
+  const text = `[AlphaRegime 模拟盘] ${alert.title}\n标的: ${alert.symbol} | 触发策略: ${alert.strategy_label ?? alert.strategy ?? '系统事件'} | 级别: ${alert.severity}\n${alert.message}`;
   const lower = clean.toLowerCase();
   const payload =
     lower.includes('oapi.dingtalk.com')
@@ -588,6 +597,8 @@ export default function App() {
           event_type: 'AUTO_TOGGLE',
           severity: 'INFO',
           symbol: 'SYSTEM',
+          strategy: 'SYSTEM_CONTROL',
+          strategy_label: '系统控制',
           title: enabled ? '自动模拟交易已开启' : '自动模拟交易已暂停',
           message: enabled
             ? '云端 24H 自动托管已开启（由 GitHub Actions 每 5 分钟扫描执行，前端保持只读同步防冲突）。'
@@ -699,6 +710,8 @@ export default function App() {
               event_type: 'ACCOUNT_RESET',
               severity: 'INFO',
               symbol: 'ACCOUNT',
+              strategy: 'SYSTEM_CONTROL',
+              strategy_label: '系统控制',
               title: '模拟盘账户已重置 (二次确认)',
               message: `虚拟资金池已重置为 $${fresh.account.initial_balance.toFixed(2)} USDT，已清空成交历史并同步云端。`,
               webhook_status: 'LOCAL_ONLY',
@@ -785,6 +798,8 @@ export default function App() {
         event_type: 'TEST_NOTIFICATION',
         severity: 'INFO',
         symbol: 'SYSTEM',
+        strategy: 'SYSTEM_CONTROL',
+        strategy_label: '系统控制',
         title: 'AlphaRegime 提醒通道测试',
         message: '桌面弹窗、提示音与远程 Webhook 联动通道已就绪。',
         webhook_status: cur.account.webhook_enabled && cur.account.webhook_url ? 'SENT' : 'LOCAL_ONLY',

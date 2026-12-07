@@ -4,6 +4,7 @@ import type {
   MacroIndicators,
   MicroIndicators,
   RsiDivergence,
+  SignalTimeframe,
   TrendDirection,
 } from './types.ts';
 
@@ -280,6 +281,7 @@ export function computeMacroIndicatorsSeries(
 ): MacroIndicators[] {
   const closes = candles.map((c) => c.close);
   const ema20Arr = computeEMA(closes, 20);
+  const ema50Arr = computeEMA(closes, 50);
   const ema60Arr = computeEMA(closes, 60);
   const atr14Arr = computeWilderATR(candles, 14);
   const atr20Arr = computeWilderATR(candles, 20);
@@ -290,6 +292,7 @@ export function computeMacroIndicatorsSeries(
 
   return candles.map((c, i) => {
     const ema20 = Number.isFinite(ema20Arr[i]) ? ema20Arr[i] : c.close;
+    const ema50 = Number.isFinite(ema50Arr[i]) ? ema50Arr[i] : c.close;
     const ema60 = Number.isFinite(ema60Arr[i]) ? ema60Arr[i] : c.close;
     const emaSpreadPct = ema60 > 0 ? (ema20 - ema60) / ema60 : 0;
 
@@ -347,6 +350,7 @@ export function computeMacroIndicatorsSeries(
       plusDI14: Number.isFinite(plusDI[i]) ? plusDI[i] : 15,
       minusDI14: Number.isFinite(minusDI[i]) ? minusDI[i] : 15,
       ema20,
+      ema50,
       ema60,
       emaSpreadPct,
       emaAlignment,
@@ -428,10 +432,26 @@ export function computeMicroIndicatorsSeries(
   });
 }
 
+export function getSignalGroupSize(tf: SignalTimeframe = '15m'): 1 | 2 | 4 {
+  switch (tf) {
+    case '30m':
+      return 2;
+    case '1h':
+      return 4;
+    default:
+      return 1;
+  }
+}
+
+export function getSignalBarDurationMs(tf: SignalTimeframe = '15m'): number {
+  return getSignalGroupSize(tf) * 15 * 60 * 1000;
+}
+
 /**
- * Aggregate 15m candles into 1H (4 bars) or 4H (16 bars) aligned buckets.
+ * Aggregate 15m candles into 15m (1 bar), 30m (2 bars), 1H (4 bars), or 4H (16 bars) aligned buckets.
  */
-export function aggregateCandles(candles15m: Candle[], groupSize: 4 | 16): Candle[] {
+export function aggregateCandles(candles15m: Candle[], groupSize: 1 | 2 | 4 | 16): Candle[] {
+  if (groupSize === 1) return candles15m;
   const bucketMs = groupSize * 15 * 60 * 1000;
   const result: Candle[] = [];
   let currentBucketKey = -1;

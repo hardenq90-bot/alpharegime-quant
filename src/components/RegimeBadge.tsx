@@ -165,11 +165,24 @@ export const StrategyPill: React.FC<StrategyPillProps> = ({ strategy, compact = 
       return (
         <div className="inline-flex flex-col gap-0.5">
           <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-300">
-            <span>放量突破动量策略</span>
+            <span>放量突破动量策略 (主引擎)</span>
           </span>
           {!compact && (
             <span className="text-[11px] text-slate-400">
-              量比≥1.8× · 1.5R平40%保本 + 2.0×ATR追踪
+              EMA20/50 顺势直通 · 1.5R平40%保本 + 2.0×ATR追踪
+            </span>
+          )}
+        </div>
+      );
+    case 'CASH_FLAT':
+      return (
+        <div className="inline-flex flex-col gap-0.5">
+          <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-300">
+            <span>空仓观望 (CASH / FLAT)</span>
+          </span>
+          {!compact && (
+            <span className="text-[11px] text-slate-400">
+              震荡期不逆势开单 · 强放量顺均线突破零滞后直通
             </span>
           )}
         </div>
@@ -177,12 +190,12 @@ export const StrategyPill: React.FC<StrategyPillProps> = ({ strategy, compact = 
     case 'BOLLINGER_RSI_MEAN_REVERSION':
       return (
         <div className="inline-flex flex-col gap-0.5">
-          <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-300">
-            <span>布林带 + RSI 均值回归</span>
+          <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-300/75">
+            <span>布林带 + RSI 均值回归 (已剥离)</span>
           </span>
           {!compact && (
-            <span className="text-[11px] text-slate-400">
-              上下轨极值反向 · 固定目标止盈
+            <span className="text-[11px] text-slate-500">
+              已从默认路由停用 · 仅保留历史单展示
             </span>
           )}
         </div>

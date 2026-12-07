@@ -28,6 +28,7 @@ import type {
   Candle,
   EngineConfig,
   MarketRegime,
+  SignalTimeframe,
 } from '../engine/types.ts';
 import { formatPrice, REGIME_COLORS, RegimeBadge } from './RegimeBadge.tsx';
 
@@ -50,28 +51,28 @@ const MODE_META: Record<
   { short: string; color: string; strokeWidth: number; desc: string }
 > = {
   DYNAMIC_ROUTER: {
-    short: '动态行情路由组合',
+    short: '动态风控趋势路由（震荡空仓版）',
     color: '#22d3ee',
     strokeWidth: 2.6,
-    desc: '4态识别 + 策略路由 + 高危锁仓/1.0×ATR收紧 + 50%限仓 + 旧仓保护',
+    desc: '放量突破主引擎 (EMA20/50 零滞后直通) + 震荡空仓观望 + 高危熔断/1.0×ATR收紧 + 止损冷却期 + 旧仓保护',
   },
   SINGLE_BREAKOUT: {
     short: '纯放量突破动量',
     color: '#10b981',
-    strokeWidth: 1.6,
-    desc: '无状态切换，全天候执行 15m 放量突破 (1.5R平40%+2.0×ATR)',
+    strokeWidth: 1.8,
+    desc: '基准对照：无高危拦截、无止损冷却期，全天候执行放量突破 (1.5R平40%+2.0×ATR)',
   },
   SINGLE_BOLLINGER_RSI: {
-    short: '纯布林带+RSI回归',
+    short: '纯布林带+RSI回归 (已剥离)',
     color: '#f59e0b',
-    strokeWidth: 1.6,
-    desc: '无状态切换，全天候执行布林带+RSI均值回归 (易在单边趋势抗单)',
+    strokeWidth: 1.4,
+    desc: '已从动态路由剥离的旧逆势策略参考（易在单边与假震荡中高频磨损）',
   },
   SINGLE_FUNDING_REVERSAL: {
-    short: '纯极端费率反转',
+    short: '纯极端费率反转 (可选)',
     color: '#a855f7',
-    strokeWidth: 1.6,
-    desc: '仅在极端费率+RSI极值/背离时反向交易',
+    strokeWidth: 1.4,
+    desc: '仅在极端费率+RSI极值/背离时反向交易（主路由默认关闭，可手动开启）',
   },
 };
 
@@ -95,8 +96,8 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
   const [visibleModes, setVisibleModes] = useState<Record<BacktestMode, boolean>>({
     DYNAMIC_ROUTER: true,
     SINGLE_BREAKOUT: true,
-    SINGLE_BOLLINGER_RSI: true,
-    SINGLE_FUNDING_REVERSAL: true,
+    SINGLE_BOLLINGER_RSI: false,
+    SINGLE_FUNDING_REVERSAL: false,
   });
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -204,6 +205,14 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
 
   const dynResult = bundle.results.DYNAMIC_ROUTER;
   const dynMetrics = dynResult.metrics;
+  const brkMetrics = bundle.results.SINGLE_BREAKOUT.metrics;
+  const deltaReturnPct = dynMetrics.totalReturnPct - brkMetrics.totalReturnPct;
+  const deltaMaxDdPct = brkMetrics.maxDrawdownPct - dynMetrics.maxDrawdownPct;
+  const deltaFrictionSaved =
+    brkMetrics.totalFees +
+    brkMetrics.totalSlippage -
+    (dynMetrics.totalFees + dynMetrics.totalSlippage);
+  const deltaSharpe = dynMetrics.sharpeRatio - brkMetrics.sharpeRatio;
 
   const chartData = useMemo(() => {
     const refCurve = dynResult.equityCurve;
@@ -313,20 +322,19 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
             <div className="flex flex-wrap items-center gap-2">
               <BarChart3 className="w-4 h-4 text-cyan-400" />
               <h2 className="text-sm font-bold text-slate-100">
-                单一策略 vs 动态行情路由组合 · 一键回测对比与参数寻优
+                动态风控趋势路由（震荡空仓版） vs 纯放量突破动量 · 对比回测与参数寻优
               </h2>
               <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                费率 {(config.takerFeeRate * 100).toFixed(2)}% + 滑点{' '}
-                {(config.slippageRate * 100).toFixed(2)}% +{' '}
-                {config.includeFundingCost ? '8H资金费率' : '无资金费'}
+                信号 {config.signalTimeframe || '15m'} · 冷却 {config.stopLossCooldownBars ?? 3} 根 · 费率 {(config.takerFeeRate * 100).toFixed(2)}% + 滑点{' '}
+                {(config.slippageRate * 100).toFixed(2)}%
               </span>
             </div>
             <p className="text-xs text-slate-400">
               {dataSource === 'BINANCE_REAL' && !binanceError
-                ? `当前使用 Binance 真实历史 15m K 线与真实历史 8H 资金费率（${bundle.barsCount15m} 根有效 15m K 线）`
+                ? `当前使用 Binance 真实历史 K 线与 8H 资金费率（${bundle.signalBarsCount} 根有效 ${bundle.signalTimeframe} 信号 K 线 / 原始 ${bundle.barsCount15m} 根 15m）`
                 : dataSource === 'CUSTOM_IMPORT' && customDataset
-                  ? `当前使用自定义导入数据：${customDataset.symbol}（${customDataset.candles15m.length} 根 15m K 线）`
-                  : `当前使用多态压力测试数据集（按今日真实币价锚定，完整覆盖 4 种行情态）`}
+                  ? `当前使用自定义导入数据：${customDataset.symbol}（${bundle.signalBarsCount} 根 ${bundle.signalTimeframe} 信号 K 线）`
+                  : `当前使用多态压力测试数据集（${bundle.signalBarsCount} 根 ${bundle.signalTimeframe} 信号 K 线，完整覆盖 4 种行情态）`}
             </p>
           </div>
 
@@ -399,6 +407,25 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
               <option value={1500}>近 15.6 天 (1,500 根 15m)</option>
               <option value={2880}>近 30 天 (2,880 根 15m)</option>
             </select>
+
+            {/* Quick Signal Timeframe Switcher (15m / 30m / 1h) */}
+            <div className="inline-flex items-center gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[11px]">
+              <span className="px-1.5 text-slate-400">信号周期</span>
+              {(['15m', '30m', '1h'] as SignalTimeframe[]).map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  onClick={() => onApplyConfig({ ...config, signalTimeframe: tf })}
+                  className={`px-2 py-1 rounded font-mono-num font-semibold cursor-pointer ${
+                    (config.signalTimeframe || '15m') === tf
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
 
             <button
               type="button"
@@ -688,6 +715,36 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
           </div>
         </div>
 
+        {/* Direct Benchmark Delta Strip: Dynamic Risk-Controlled Router vs Pure Breakout Baseline */}
+        <div className="px-4 py-2.5 bg-[#0b1320] border-b border-slate-800/80 grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs font-mono-num">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <span className="text-[11px] text-slate-400 font-sans">净收益差 (vs 纯突破)</span>
+            <span className={`font-bold ${deltaReturnPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {deltaReturnPct >= 0 ? '+' : ''}
+              {deltaReturnPct.toFixed(2)}%
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <span className="text-[11px] text-slate-400 font-sans">最大回撤改善</span>
+            <span className={`font-bold ${deltaMaxDdPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {deltaMaxDdPct >= 0 ? `降低 ${deltaMaxDdPct.toFixed(2)}%` : `增加 ${Math.abs(deltaMaxDdPct).toFixed(2)}%`}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <span className="text-[11px] text-slate-400 font-sans">手续费+滑点节省</span>
+            <span className={`font-bold ${deltaFrictionSaved >= 0 ? 'text-cyan-300' : 'text-rose-400'}`}>
+              {deltaFrictionSaved >= 0 ? `省 $${deltaFrictionSaved.toFixed(0)}` : `多 $${Math.abs(deltaFrictionSaved).toFixed(0)}`}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800">
+            <span className="text-[11px] text-slate-400 font-sans">夏普比率差 (Δ SR)</span>
+            <span className={`font-bold ${deltaSharpe >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {deltaSharpe >= 0 ? '+' : ''}
+              {deltaSharpe.toFixed(2)}
+            </span>
+          </div>
+        </div>
+
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
@@ -734,7 +791,12 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
                             </span>
                             {isDyn && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 whitespace-nowrap">
-                                闭环路由
+                                主路由
+                              </span>
+                            )}
+                            {mode === 'SINGLE_BREAKOUT' && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 whitespace-nowrap">
+                                基准对照
                               </span>
                             )}
                           </div>
@@ -808,7 +870,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
         </div>
 
         {/* Dynamic Router Closed-Loop Audit Strip */}
-        <div className="px-4 py-3 bg-[#0a0f18] border-t border-slate-800 grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+        <div className="px-4 py-3 bg-[#0a0f18] border-t border-slate-800 grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
           <div className="flex items-center gap-2.5">
             <TrendingUp className="w-4 h-4 text-emerald-400 shrink-0" />
             <div>
@@ -833,6 +895,15 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
               <div className="text-[11px] text-slate-400">高危旧仓 1.0×ATR 止损收紧</div>
               <div className="font-mono-num font-bold text-amber-300">
                 {dynMetrics.highVolTightenCount} 次收紧
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <Shield className="w-4 h-4 text-purple-400 shrink-0" />
+            <div>
+              <div className="text-[11px] text-slate-400">止损冷却拦截 ({config.stopLossCooldownBars ?? 3}根防打损)</div>
+              <div className="font-mono-num font-bold text-purple-300">
+                {dynMetrics.cooldownBlockedSignals} 次拦截
               </div>
             </div>
           </div>
@@ -1114,7 +1185,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
           <div className="flex items-center gap-2">
             <Coins className="w-4 h-4 text-amber-400" />
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              动态路由组合 · 真实交易成本拆解
+              动态风控趋势路由（震荡空仓版） · 真实交易成本拆解
             </h3>
           </div>
           <div className="space-y-2 text-xs font-mono-num">
@@ -1179,9 +1250,9 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
         <div className="2xl:col-span-7 bg-[#0d121c] border border-slate-800/90 rounded-xl p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              按开仓市场状态归因 (验证高危波动零开单)
+              按开仓市场状态归因 (验证高危波动零开单 + 震荡零逆势)
             </h3>
-            <span className="text-[11px] text-slate-400">动态行情路由组合策略</span>
+            <span className="text-[11px] text-slate-400">动态风控趋势路由（震荡空仓版）</span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
@@ -1205,10 +1276,12 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
                       {row.regime === 'HIGH_VOLATILITY'
                         ? '全局锁仓禁止开新单'
                         : row.regime === 'EXTREME_SENTIMENT'
-                          ? '极端费率反转 (50%仓)'
+                          ? config.enableExtremeReversal
+                            ? '极端费率反转 (50%轻仓 · 已开启)'
+                            : '反转关闭 · 顺EMA放量突破直通'
                           : row.regime === 'TRENDING'
-                            ? '放量突破动量'
-                            : '布林带+RSI均值回归'}
+                            ? '放量突破动量 (1.5R+2.0×ATR)'
+                            : '空仓观望 / 顺EMA放量突破零滞后直通'}
                     </td>
                     <td className="py-2.5 px-3 text-right text-slate-200 font-semibold whitespace-nowrap">
                       {row.tradeCount}

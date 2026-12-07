@@ -21,6 +21,7 @@ export interface RouterStepCounters {
   highVolBlockedSignals: number;
   highVolTightenCount: number;
   oldPositionProtectedCount: number;
+  cooldownBlockedSignals: number;
 }
 
 export interface RouterStepResult {
@@ -29,6 +30,7 @@ export interface RouterStepResult {
   closedTrade: ClosedTrade | null;
   events: ExecutionEvent[];
   countersDelta: RouterStepCounters;
+  triggeredStopLossCooldown: boolean;
 }
 
 const EIGHT_HOURS_MS = 8 * 60 * 60 * 1000;
@@ -79,6 +81,7 @@ export function processRouterBar(params: {
   config: EngineConfig;
   mode: BacktestMode;
   tradeSeq: number;
+  cooldownBarsRemaining?: number;
 }): RouterStepResult {
   const {
     symbol,
@@ -89,17 +92,20 @@ export function processRouterBar(params: {
     config,
     mode,
     tradeSeq,
+    cooldownBarsRemaining = 0,
   } = params;
 
   let position = params.position ? { ...params.position } : null;
   let equity = params.equity;
   let closedTrade: ClosedTrade | null = null;
+  let triggeredStopLossCooldown = false;
   const events: ExecutionEvent[] = [];
   const countersDelta: RouterStepCounters = {
     partialTpTriggerCount: 0,
     highVolBlockedSignals: 0,
     highVolTightenCount: 0,
     oldPositionProtectedCount: 0,
+    cooldownBlockedSignals: 0,
   };
 
   const isRouter = mode === 'DYNAMIC_ROUTER';
@@ -256,6 +262,11 @@ export function processRouterBar(params: {
         returnOnNotionalPct: (totalNet / position.initialNotional) * 100,
         rMultiple: totalNet / riskUsd,
       };
+
+      // Trigger single-symbol stop-loss cooldown on losing / initial stop-outs (not winning trailing TPs)
+      if (!position.partialTpDone || totalNet < 0) {
+        triggeredStopLossCooldown = true;
+      }
 
       position = null;
     } else {
@@ -425,7 +436,12 @@ export function processRouterBar(params: {
             rMultiple: totalNet / riskUsd,
           };
 
-          position = null;
+          // Trigger single-symbol stop-loss cooldown on losing / initial stop-outs (not winning trailing TPs)
+      if (!position.partialTpDone || totalNet < 0) {
+        triggeredStopLossCooldown = true;
+      }
+
+      position = null;
         }
       }
 
@@ -482,19 +498,19 @@ export function processRouterBar(params: {
 
     if (isRouter) {
       if (regimeSnap.regime === 'HIGH_VOLATILITY') {
-        // Global lockdown: prohibit opening new orders!
-        // Check if any underlying strategy would have fired, so we can report blocked count accurately
-        const fallbackDir =
-          regimeSnap.indicators.emaAlignment !== 'NONE'
-            ? regimeSnap.indicators.emaAlignment
-            : micro.ema20 > micro.ema60
-              ? 'BULL'
-              : micro.ema20 < micro.ema60
-                ? 'BEAR'
-                : 'NONE';
+        // Priority 1 Global Lockdown: prohibit opening new orders!
+        // Measure how many core breakout signals were blocked by the High-Vol moat
         const wouldFire =
-          evaluateBreakoutMomentumSignal(micro, prevMicro, regimeSnap.indicators, fallbackDir, config) ||
-          evaluateBollingerRsiSignal(micro, prevMicro, config);
+          evaluateBreakoutMomentumSignal(
+            micro,
+            prevMicro,
+            regimeSnap.indicators,
+            'NONE',
+            config
+          ) ||
+          (config.enableExtremeReversal
+            ? evaluateExtremeFundingReversalSignal(micro, prevMicro, regimeSnap, config, true)
+            : null);
         if (wouldFire) {
           countersDelta.highVolBlockedSignals += 1;
           events.push({
@@ -507,24 +523,46 @@ export function processRouterBar(params: {
             detail: `高危波动全局锁仓：拦截 ${wouldFire.side === 'LONG' ? '多头' : '空头'} 开仓信号，禁止开新单`,
           });
         }
-      } else if (regimeSnap.regime === 'EXTREME_SENTIMENT') {
-        signal = evaluateExtremeFundingReversalSignal(
-          micro,
-          prevMicro,
-          regimeSnap,
-          config,
-          false
-        );
-      } else if (regimeSnap.regime === 'TRENDING') {
-        signal = evaluateBreakoutMomentumSignal(
-          micro,
-          prevMicro,
-          regimeSnap.indicators,
-          regimeSnap.trendDirection,
-          config
-        );
-      } else if (regimeSnap.regime === 'RANGING') {
-        signal = evaluateBollingerRsiSignal(micro, prevMicro, config);
+      } else {
+        // Non-High-Volatility routing:
+        // 1. Optional Extreme Funding Reversal (OFF by default; manual toggle in ParameterPanel)
+        // 2. Core Engine: Zero-Lag Volume Breakout Momentum aligned with macro EMA20/EMA50
+        //    (directly enters breakout ignition without waiting for lagged TRENDING debounce;
+        //     dull RANGING without volume breakout stays strictly CASH / FLAT — no Bollinger+RSI churn!)
+        let candidate: SignalCandidate | null = null;
+        if (regimeSnap.regime === 'EXTREME_SENTIMENT' && config.enableExtremeReversal) {
+          candidate = evaluateExtremeFundingReversalSignal(
+            micro,
+            prevMicro,
+            regimeSnap,
+            config,
+            false
+          );
+        } else {
+          candidate = evaluateBreakoutMomentumSignal(
+            micro,
+            prevMicro,
+            regimeSnap.indicators,
+            regimeSnap.trendDirection,
+            config
+          );
+        }
+
+        if (candidate && cooldownBarsRemaining > 0) {
+          countersDelta.cooldownBlockedSignals += 1;
+          events.push({
+            timestamp: bar.timestamp,
+            symbol,
+            type: 'COOLDOWN_BLOCKED',
+            regime: regimeSnap.regime,
+            strategy: candidate.strategy,
+            price: bar.close,
+            detail: `止损冷却期拦截（剩余 ${cooldownBarsRemaining} 根 ${config.signalTimeframe || '15m'} K线）：防止假突破区间反复打损`,
+          });
+          signal = null;
+        } else {
+          signal = candidate;
+        }
       }
     } else if (mode === 'SINGLE_BREAKOUT') {
       signal = evaluateBreakoutMomentumSignal(
@@ -623,5 +661,6 @@ export function processRouterBar(params: {
     closedTrade,
     events,
     countersDelta,
+    triggeredStopLossCooldown,
   };
 }

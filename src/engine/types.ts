@@ -8,9 +8,11 @@ export type StrategyId =
   | 'RISK_LOCKDOWN'
   | 'EXTREME_FUNDING_REVERSAL'
   | 'BREAKOUT_MOMENTUM'
+  | 'CASH_FLAT'
   | 'BOLLINGER_RSI_MEAN_REVERSION';
 
 export type MacroTimeframe = '1H' | '4H';
+export type SignalTimeframe = '15m' | '30m' | '1h';
 export type TrendDirection = 'BULL' | 'BEAR' | 'NONE';
 export type SentimentBias = 'OVERHEATED_LONG' | 'PANIC_SHORT' | 'NEUTRAL';
 export type RsiDivergence = 'BULLISH' | 'BEARISH' | 'NONE';
@@ -48,6 +50,7 @@ export interface MacroIndicators {
   plusDI14: number;
   minusDI14: number;
   ema20: number;
+  ema50?: number;
   ema60: number;
   emaSpreadPct: number; // (EMA20 - EMA60) / EMA60
   emaAlignment: TrendDirection;
@@ -74,6 +77,7 @@ export interface MicroIndicators {
   volume: number;
   ema9: number;
   ema20: number;
+  ema50?: number;
   ema60: number;
   atr14: number;
   rsi14: number;
@@ -125,8 +129,9 @@ export interface RegimeSnapshot {
 }
 
 export interface EngineConfig {
-  // Macro detection
+  // Macro detection & signal execution timeframe
   macroTimeframe: MacroTimeframe;
+  signalTimeframe: SignalTimeframe; // default '15m' (supports '15m' | '30m' | '1h')
   adxTrendThreshold: number; // default 25
   adxRangeThreshold: number; // default 20 (hysteresis exit threshold)
   minEmaSpreadPct: number; // default 0.0015 (0.15%)
@@ -138,6 +143,8 @@ export interface EngineConfig {
   trendDebounceBars: number; // default 2
 
   // Strategy execution parameters
+  enableExtremeReversal: boolean; // default false (optional manual toggle)
+  stopLossCooldownBars: number; // default 3 bars cooldown per symbol after a stop-loss
   breakoutLookbackBars: number; // default 20
   breakoutVolumeMult: number; // default 1.8
   breakoutInitialStopAtr: number; // default 1.5
@@ -163,6 +170,7 @@ export interface EngineConfig {
 
 export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   macroTimeframe: '1H',
+  signalTimeframe: '15m',
   adxTrendThreshold: 25,
   adxRangeThreshold: 20,
   minEmaSpreadPct: 0.0015,
@@ -173,6 +181,8 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
   highVolAtrRatio: 1.5,
   trendDebounceBars: 2,
 
+  enableExtremeReversal: false,
+  stopLossCooldownBars: 3,
   breakoutLookbackBars: 20,
   breakoutVolumeMult: 1.8,
   breakoutInitialStopAtr: 1.5,
@@ -197,7 +207,7 @@ export const DEFAULT_ENGINE_CONFIG: EngineConfig = {
 
 export interface SignalCandidate {
   side: PositionSide;
-  strategy: Exclude<StrategyId, 'RISK_LOCKDOWN'>;
+  strategy: Exclude<StrategyId, 'RISK_LOCKDOWN' | 'CASH_FLAT'>;
   entryPrice: number;
   stopLoss: number;
   takeProfit: number | null; // null for Breakout Momentum (no rigid fixed TP)
@@ -209,7 +219,7 @@ export interface ActivePosition {
   id: string;
   symbol: string;
   side: PositionSide;
-  originStrategy: Exclude<StrategyId, 'RISK_LOCKDOWN'>;
+  originStrategy: Exclude<StrategyId, 'RISK_LOCKDOWN' | 'CASH_FLAT'>;
   entryRegime: MarketRegime;
   entryTime: number;
   entryPrice: number; // Effective fill price including slippage
@@ -246,6 +256,7 @@ export type ExecutionEventType =
   | 'TRAILING_STOP_UPDATE'
   | 'HIGH_VOL_LOCKDOWN'
   | 'HIGH_VOL_STOP_TIGHTEN'
+  | 'COOLDOWN_BLOCKED'
   | 'OLD_POSITION_PROTECTED'
   | 'FUNDING_SETTLEMENT'
   | 'EXIT_STOP'
@@ -267,7 +278,7 @@ export interface ClosedTrade {
   id: string;
   symbol: string;
   side: PositionSide;
-  originStrategy: Exclude<StrategyId, 'RISK_LOCKDOWN'>;
+  originStrategy: Exclude<StrategyId, 'RISK_LOCKDOWN' | 'CASH_FLAT'>;
   entryRegime: MarketRegime;
   exitRegime: MarketRegime;
   entryTime: number;
@@ -339,6 +350,7 @@ export interface BacktestMetrics {
   highVolBlockedSignals: number;
   highVolTightenCount: number;
   oldPositionProtectedCount: number;
+  cooldownBlockedSignals: number;
 }
 
 export interface BacktestResult {
@@ -355,7 +367,9 @@ export interface BacktestResult {
 export interface BacktestComparisonBundle {
   symbolLabel: string;
   macroTimeframe: MacroTimeframe;
+  signalTimeframe: SignalTimeframe;
   barsCount15m: number;
+  signalBarsCount: number;
   startTime: number;
   endTime: number;
   regimeDistribution: Record<MarketRegime, number>; // percentage of bars

@@ -25,16 +25,19 @@ export function createInitialRegimeState(timestamp = 0): RegimeMachineState {
   };
 }
 
-export function mapRegimeToStrategy(regime: MarketRegime): StrategyId {
+export function mapRegimeToStrategy(
+  regime: MarketRegime,
+  enableExtremeReversal = false
+): StrategyId {
   switch (regime) {
     case 'HIGH_VOLATILITY':
       return 'RISK_LOCKDOWN';
     case 'EXTREME_SENTIMENT':
-      return 'EXTREME_FUNDING_REVERSAL';
+      return enableExtremeReversal ? 'EXTREME_FUNDING_REVERSAL' : 'CASH_FLAT';
     case 'TRENDING':
       return 'BREAKOUT_MOMENTUM';
     case 'RANGING':
-      return 'BOLLINGER_RSI_MEAN_REVERSION';
+      return 'CASH_FLAT';
   }
 }
 
@@ -58,11 +61,13 @@ export function getStrategyLabel(strategy: StrategyId): string {
     case 'RISK_LOCKDOWN':
       return '熔断锁仓 · 禁止开新单 (1.0×ATR收紧)';
     case 'EXTREME_FUNDING_REVERSAL':
-      return '极端费率背离反转 (50%仓位)';
+      return '极端费率背离反转 (50%仓位 · 可选)';
     case 'BREAKOUT_MOMENTUM':
       return '放量突破动量 (1.5R分批+2.0×ATR追踪)';
+    case 'CASH_FLAT':
+      return '空仓观望 (CASH/FLAT · 仅顺大周期均线放量突破直通)';
     case 'BOLLINGER_RSI_MEAN_REVERSION':
-      return '布林带+RSI均值回归 (固定止盈)';
+      return '布林带+RSI均值回归 (已从默认路由剥离)';
   }
 }
 
@@ -265,12 +270,12 @@ export function evaluateRegimeBar(
     lastRegimeChangeTs: changed ? indicators.timestamp : prevState.lastRegimeChangeTs,
   };
 
-  const activeStrategy = mapRegimeToStrategy(nextRegime);
+  const activeStrategy = mapRegimeToStrategy(nextRegime, config.enableExtremeReversal);
   const entryLocked = nextRegime === 'HIGH_VOLATILITY';
   const positionSizeMultiplier =
     nextRegime === 'HIGH_VOLATILITY'
       ? 0
-      : nextRegime === 'EXTREME_SENTIMENT'
+      : nextRegime === 'EXTREME_SENTIMENT' && config.enableExtremeReversal
         ? config.extremeSentimentSizeRatio
         : 1.0;
 
@@ -285,7 +290,9 @@ export function evaluateRegimeBar(
     {
       priority: 2,
       regime: 'EXTREME_SENTIMENT',
-      label: 'P2 极端情绪 (费率+RSI/背离)',
+      label: config.enableExtremeReversal
+        ? 'P2 极端情绪 (可选反转已开启 · 50%轻仓)'
+        : 'P2 极端情绪 (反转开关默认关闭)',
       triggered: !isHighVol && isExtremeSentiment,
       detail: `|费率|=${(absFunding * 100).toFixed(4)}% (阈值>${(config.fundingRateThreshold * 100).toFixed(2)}%) | RSI=${indicators.rsi14.toFixed(1)} | 背离=${indicators.rsiDivergence === 'NONE' ? '无' : indicators.rsiDivergence === 'BEARISH' ? '顶背离' : '底背离'}`,
     },
@@ -299,9 +306,9 @@ export function evaluateRegimeBar(
     {
       priority: 4,
       regime: 'RANGING',
-      label: 'P4 宽幅震荡 (兜底震荡态)',
+      label: 'P4 宽幅震荡 (空仓观望 · 顺均线放量突破直通)',
       triggered: nextRegime === 'RANGING',
-      detail: `ADX=${indicators.adx14.toFixed(1)} | 布林带宽度=${(indicators.bollinger.bandwidth * 100).toFixed(2)}% | %B=${(indicators.bollinger.percentB * 100).toFixed(0)}%`,
+      detail: `ADX=${indicators.adx14.toFixed(1)} | 默认空仓观望不逆势开单 · 强放量突破且 EMA20/50 顺向时零滞后直通`,
     },
   ];
 

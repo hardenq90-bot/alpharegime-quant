@@ -217,6 +217,10 @@ export function normalizePaperDoc(
         ? inner.last_scan_summary
         : base.last_scan_summary,
     next_alert_id: Number(inner.next_alert_id) || 1,
+    symbol_cooldown_until:
+      inner.symbol_cooldown_until && typeof inner.symbol_cooldown_until === 'object'
+        ? (inner.symbol_cooldown_until as Record<string, number>)
+        : {},
   };
 
   recomputeAccountDerived(doc);

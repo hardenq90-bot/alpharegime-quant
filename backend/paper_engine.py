@@ -7,10 +7,20 @@ from typing import Any, Dict, List, Optional, Tuple
 from database import PaperDatabase, now_ms, utc_date_str
 from indicators_regime import (
     Candle,
+    aggregate_candles,
     compute_latest_micro,
     evaluate_regime_latest,
     evaluate_routed_15m_signal,
+    get_signal_group_size,
 )
+
+STRATEGY_LABELS = {
+    "BREAKOUT_MOMENTUM": "放量突破动量 (EMA20/50)",
+    "EXTREME_FUNDING_REVERSAL": "极端费率反转 (可选50%仓)",
+    "RISK_LOCKDOWN": "高危波动风控熔断",
+    "STOP_LOSS_COOLDOWN": "止损冷却期防打损",
+    "CASH_FLAT": "震荡空仓观望",
+}
 from notifier import AlertNotifier
 
 
@@ -54,6 +64,7 @@ class PaperTradingEngine:
         self.db = db
         self.notifier = notifier
         self.last_regime_map: Dict[str, Dict[str, Any]] = {}
+        self.symbol_cooldown_until: Dict[str, int] = {}
         self.last_scan_summary: str = "等待首次扫描"
 
     # ---------- Account Metrics & State Serialization ----------
@@ -344,13 +355,14 @@ class PaperTradingEngine:
 
         self._snapshot_equity(force=True, ts=ts)
         side_cn = "做多 LONG" if side == "LONG" else "做空 SHORT"
+        strat_label = STRATEGY_LABELS.get(origin_strategy, origin_strategy)
         self.notifier.emit(
             event_type="AUTO_OPEN",
             severity="INFO",
             symbol=symbol,
             title=f"自动开仓 {symbol} {side_cn} ({leverage}× 逐仓)",
             message=(
-                f"成交价 {fill_price:.4f} | 保证金 {isolated_margin:.2f} USDT (名义 {notional:.1f} U) "
+                f"触发策略: {strat_label} | 成交价 {fill_price:.4f} | 保证金 {isolated_margin:.2f} USDT (名义 {notional:.1f} U) "
                 f"| 止损 {stop_loss:.4f} | 预估强平 {liq_price:.4f} | 手续费 {entry_fee:.2f} U — {reason}"
             ),
         )
@@ -474,13 +486,14 @@ class PaperTradingEngine:
             if is_liquidation
             else ("PARTIAL_CLOSE_1_5R" if is_partial else "AUTO_CLOSE")
         )
+        strat_label = STRATEGY_LABELS.get(str(pos.get("origin_strategy", "")), str(pos.get("origin_strategy", "")))
         self.notifier.emit(
             event_type=event_type,
             severity=severity,
             symbol=pos["symbol"],
             title=f"{'部分减仓' if is_partial else ('模拟强平' if is_liquidation else '自动平仓')} {pos['symbol']} ({close_reason})",
             message=(
-                f"平仓价 {fill_price:.4f} | 净盈亏 {'+' if net_pnl >= 0 else ''}{net_pnl:.2f} USDT "
+                f"触发策略: {strat_label} | 平仓价 {fill_price:.4f} | 净盈亏 {'+' if net_pnl >= 0 else ''}{net_pnl:.2f} USDT "
                 f"({'+' if roe_pct >= 0 else ''}{roe_pct:.2f}% ROE) | 手续费 {total_fee:.2f} U | 滑点 {total_slip:.2f} U"
             ),
         )
@@ -521,7 +534,12 @@ class PaperTradingEngine:
         closed_count = 0
         partial_count = 0
 
-        # Step 1: Evaluate regimes & micro indicators for all symbols
+        # Step 1: Evaluate regimes & signal-timeframe micro indicators for all symbols
+        sig_tf = str(cfg.get("signalTimeframe", "15m"))
+        sig_group = get_signal_group_size(sig_tf)
+        cooldown_bars = max(0, int(round(float(cfg.get("stopLossCooldownBars", 3)))))
+        cooldown_ms = cooldown_bars * sig_group * 15 * 60 * 1000
+
         regimes: Dict[str, Dict[str, Any]] = {}
         micros: Dict[str, Tuple[Dict[str, float], Optional[Dict[str, float]]]] = {}
         for sym, payload in market_snapshot.items():
@@ -529,7 +547,8 @@ class PaperTradingEngine:
             if len(candles_15m) < 60:
                 continue
             regimes[sym] = evaluate_regime_latest(sym, candles_15m, cfg)
-            micros[sym] = compute_latest_micro(candles_15m, int(cfg.get("breakoutLookbackBars", 20)))
+            sig_candles = aggregate_candles(candles_15m, sig_group)
+            micros[sym] = compute_latest_micro(sig_candles, int(cfg.get("breakoutLookbackBars", 20)))
 
         self.last_regime_map = regimes
 
@@ -602,6 +621,8 @@ class PaperTradingEngine:
                     is_liquidation=True,
                     timestamp_ms=ts,
                 )
+                if cooldown_ms > 0:
+                    self.symbol_cooldown_until[sym] = ts + cooldown_ms
                 closed_count += 1
                 continue
 
@@ -621,7 +642,7 @@ class PaperTradingEngine:
                 else:
                     reason = "触发初始止损"
 
-                self.close_position(
+                tr = self.close_position(
                     pos["id"],
                     raw_exit_price=mark_price,
                     exit_regime=cur_regime,
@@ -629,6 +650,8 @@ class PaperTradingEngine:
                     close_ratio=1.0,
                     timestamp_ms=ts,
                 )
+                if cooldown_ms > 0 and (not bool(pos["partial_tp_done"]) or (tr and float(tr["net_pnl"]) < 0)):
+                    self.symbol_cooldown_until[sym] = ts + cooldown_ms
                 closed_count += 1
                 continue
 
@@ -711,6 +734,8 @@ class PaperTradingEngine:
         if auto_enabled:
             for sym, reg in regimes.items():
                 if reg["entry_locked"]:
+                    continue
+                if self.symbol_cooldown_until.get(sym, 0) > ts:
                     continue
                 micro, prev_micro = micros.get(sym, ({}, None))
                 sig = evaluate_routed_15m_signal(reg, micro, prev_micro, cfg)

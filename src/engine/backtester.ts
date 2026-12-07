@@ -13,36 +13,42 @@ import type {
   RegimeAttribution,
   RegimeSnapshot,
 } from './types.ts';
-import { aggregateCandles, computeMicroIndicatorsSeries } from './indicators.ts';
+import {
+  aggregateCandles,
+  computeMicroIndicatorsSeries,
+  getSignalGroupSize,
+} from './indicators.ts';
 import { evaluateRegimeSeries } from './regimeDetector.ts';
 import { processRouterBar } from './strategyRouter.ts';
 import type { RouterStepCounters } from './strategyRouter.ts';
 
 const MODE_LABELS: Record<BacktestMode, string> = {
-  DYNAMIC_ROUTER: '动态行情路由组合策略',
-  SINGLE_BREAKOUT: '单一策略：放量突破动量',
-  SINGLE_BOLLINGER_RSI: '单一策略：布林带+RSI回归',
-  SINGLE_FUNDING_REVERSAL: '单一策略：极端费率反转',
+  DYNAMIC_ROUTER: '动态风控趋势路由（震荡空仓版）',
+  SINGLE_BREAKOUT: '纯放量突破动量（基准对照）',
+  SINGLE_BOLLINGER_RSI: '已剥离参考：纯布林带+RSI回归',
+  SINGLE_FUNDING_REVERSAL: '可选辅策略：纯极端费率反转',
 };
 
 /**
- * Aligns each 15m bar with its macro regime snapshot WITHOUT look-ahead bias:
+ * Aligns each signal-timeframe bar (15m / 30m / 1h) with its macro regime snapshot WITHOUT look-ahead bias:
  * - Uses the latest COMPLETED macro bar (bucketEnd <= bar.timestamp)
  * - Exception: Priority 1 HIGH_VOLATILITY zero-delay check also monitors live intrabar spike
  *   using running high/low of the forming macro bucket vs prior completed ATR(14)!
  */
-function buildAlignedRegimePer15m(
+function buildAlignedRegimePerSignalBar(
   symbol: string,
   candles15m: Candle[],
+  signalCandles: Candle[],
   config: EngineConfig
 ): {
   macroSnapshots: RegimeSnapshot[];
-  alignedPer15m: RegimeSnapshot[];
-  warmupBars15m: number;
+  alignedPerSignalBar: RegimeSnapshot[];
+  warmupSignalBars: number;
 } {
-  const groupSize: 4 | 16 = config.macroTimeframe === '4H' ? 16 : 4;
-  const bucketMs = groupSize * 15 * 60 * 1000;
-  const macroCandles = aggregateCandles(candles15m, groupSize);
+  const macroGroupSize: 4 | 16 = config.macroTimeframe === '4H' ? 16 : 4;
+  const sigGroupSize = getSignalGroupSize(config.signalTimeframe);
+  const bucketMs = macroGroupSize * 15 * 60 * 1000;
+  const macroCandles = aggregateCandles(candles15m, macroGroupSize);
   const { snapshots: macroSnapshots } = evaluateRegimeSeries(
     symbol,
     config.macroTimeframe,
@@ -54,13 +60,13 @@ function buildAlignedRegimePer15m(
   const bucketToIdx = new Map<number, number>();
   macroCandles.forEach((mc, idx) => bucketToIdx.set(mc.timestamp, idx));
 
-  const alignedPer15m: RegimeSnapshot[] = new Array(candles15m.length);
+  const alignedPerSignalBar: RegimeSnapshot[] = new Array(signalCandles.length);
   let formingBucketTs = -1;
   let formingHigh = -Infinity;
   let formingLow = Infinity;
 
-  for (let i = 0; i < candles15m.length; i++) {
-    const c = candles15m[i];
+  for (let i = 0; i < signalCandles.length; i++) {
+    const c = signalCandles[i];
     const currentBucketTs = Math.floor(c.timestamp / bucketMs) * bucketMs;
     if (currentBucketTs !== formingBucketTs) {
       formingBucketTs = currentBucketTs;
@@ -72,7 +78,7 @@ function buildAlignedRegimePer15m(
     }
 
     const currentIdx = bucketToIdx.get(currentBucketTs) ?? 0;
-    // Use previous COMPLETED macro bar (strictly no lookahead into future 15m bars of same hour)
+    // Use previous COMPLETED macro bar (strictly no lookahead into future intrabar action)
     const completedIdx = Math.max(0, currentIdx - 1);
     const baseSnap = macroSnapshots[completedIdx];
 
@@ -85,7 +91,7 @@ function buildAlignedRegimePer15m(
       baseSnap.regime !== 'HIGH_VOLATILITY' &&
       liveSpikeMult > config.highVolBarAtrMult
     ) {
-      alignedPer15m[i] = {
+      alignedPerSignalBar[i] = {
         ...baseSnap,
         timestamp: c.timestamp,
         regime: 'HIGH_VOLATILITY',
@@ -100,19 +106,23 @@ function buildAlignedRegimePer15m(
         },
       };
     } else {
-      alignedPer15m[i] = baseSnap;
+      alignedPerSignalBar[i] = baseSnap;
     }
   }
 
   // Warmup: need at least 60 macro bars for ATR(60) & EMA(60) to stabilize
-  const warmupBars15m = Math.min(candles15m.length - 10, 60 * groupSize);
-  return { macroSnapshots, alignedPer15m, warmupBars15m };
+  const warmupBars15m = 60 * macroGroupSize;
+  const warmupSignalBars = Math.min(
+    Math.max(0, signalCandles.length - 10),
+    Math.max(30, Math.ceil(warmupBars15m / sigGroupSize))
+  );
+  return { macroSnapshots, alignedPerSignalBar, warmupSignalBars };
 }
 
-function computeSharpeRatio(equityCurve: EquityPoint[]): number {
-  if (equityCurve.length < 96) return 0;
-  // Daily equity return sampling (96 x 15m bars = 24h), annualized by sqrt(365) for 24/7 crypto
-  const step = 96;
+function computeSharpeRatio(equityCurve: EquityPoint[], barsPerDay = 96): number {
+  const step = Math.max(1, Math.round(barsPerDay));
+  if (equityCurve.length < step) return 0;
+  // Daily equity return sampling annualized by sqrt(365) for 24/7 crypto
   const returns: number[] = [];
   for (let i = step; i < equityCurve.length; i += step) {
     const prevEq = equityCurve[i - step].equity;
@@ -216,7 +226,10 @@ function summarizeBacktest(params: {
     avgLoss,
     profitLossRatio,
     profitFactor,
-    sharpeRatio: computeSharpeRatio(equityCurve),
+    sharpeRatio: computeSharpeRatio(
+      equityCurve,
+      Math.max(1, Math.round(96 / getSignalGroupSize(config.signalTimeframe)))
+    ),
     maxDrawdownPct,
     grossPnl,
     totalFees,
@@ -227,6 +240,7 @@ function summarizeBacktest(params: {
     highVolBlockedSignals: counters.highVolBlockedSignals,
     highVolTightenCount: counters.highVolTightenCount,
     oldPositionProtectedCount: counters.oldPositionProtectedCount,
+    cooldownBlockedSignals: counters.cooldownBlockedSignals,
   };
 
   return {
@@ -250,10 +264,13 @@ export function runSingleSymbolBacktest(
   config: EngineConfig,
   mode: BacktestMode
 ): BacktestResult {
-  const microSeries = computeMicroIndicatorsSeries(candles15m, config.breakoutLookbackBars);
-  const { alignedPer15m, warmupBars15m } = buildAlignedRegimePer15m(
+  const sigGroupSize = getSignalGroupSize(config.signalTimeframe);
+  const signalCandles = aggregateCandles(candles15m, sigGroupSize);
+  const microSeries = computeMicroIndicatorsSeries(signalCandles, config.breakoutLookbackBars);
+  const { alignedPerSignalBar, warmupSignalBars } = buildAlignedRegimePerSignalBar(
     symbol,
     candles15m,
+    signalCandles,
     config
   );
 
@@ -261,6 +278,7 @@ export function runSingleSymbolBacktest(
   let peakEquity = equity;
   let position: ActivePosition | null = null;
   let tradeSeq = 1;
+  let cooldownRemaining = 0;
 
   const trades: ClosedTrade[] = [];
   const events: ExecutionEvent[] = [];
@@ -270,13 +288,14 @@ export function runSingleSymbolBacktest(
     highVolBlockedSignals: 0,
     highVolTightenCount: 0,
     oldPositionProtectedCount: 0,
+    cooldownBlockedSignals: 0,
   };
 
-  for (let i = warmupBars15m; i < candles15m.length; i++) {
-    const bar = candles15m[i];
+  for (let i = warmupSignalBars; i < signalCandles.length; i++) {
+    const bar = signalCandles[i];
     const micro = microSeries[i];
     const prevMicro = i > 0 ? microSeries[i - 1] : null;
-    const regimeSnap = alignedPer15m[i];
+    const regimeSnap = alignedPerSignalBar[i];
 
     const step = processRouterBar({
       symbol,
@@ -289,6 +308,7 @@ export function runSingleSymbolBacktest(
       config,
       mode,
       tradeSeq,
+      cooldownBarsRemaining: mode === 'DYNAMIC_ROUTER' ? cooldownRemaining : 0,
     });
 
     const openedNew = !position && step.position !== null;
@@ -303,6 +323,15 @@ export function runSingleSymbolBacktest(
     counters.highVolBlockedSignals += step.countersDelta.highVolBlockedSignals;
     counters.highVolTightenCount += step.countersDelta.highVolTightenCount;
     counters.oldPositionProtectedCount += step.countersDelta.oldPositionProtectedCount;
+    counters.cooldownBlockedSignals += step.countersDelta.cooldownBlockedSignals;
+
+    // Advance single-symbol stop-loss cooldown counter
+    if (cooldownRemaining > 0) {
+      cooldownRemaining -= 1;
+    }
+    if (mode === 'DYNAMIC_ROUTER' && step.triggeredStopLossCooldown) {
+      cooldownRemaining = Math.max(0, Math.round(config.stopLossCooldownBars));
+    }
 
     // Mark-to-market equity including unrealized PnL of open position
     let markEquity = equity;
@@ -327,9 +356,9 @@ export function runSingleSymbolBacktest(
   }
 
   // Close any open position cleanly at final bar close for accurate end-of-test accounting
-  if (position && candles15m.length > 0) {
-    const lastBar = candles15m[candles15m.length - 1];
-    const lastSnap = alignedPer15m[alignedPer15m.length - 1];
+  if (position && signalCandles.length > 0) {
+    const lastBar = signalCandles[signalCandles.length - 1];
+    const lastSnap = alignedPerSignalBar[alignedPerSignalBar.length - 1];
     const isBuy = position.side === 'SHORT';
     const slipPerUnit = lastBar.close * config.slippageRate;
     const fillPrice = isBuy ? lastBar.close + slipPerUnit : lastBar.close - slipPerUnit;
@@ -471,12 +500,15 @@ export function runBacktestComparison(
           highVolTightenCount: acc.highVolTightenCount + r.metrics.highVolTightenCount,
           oldPositionProtectedCount:
             acc.oldPositionProtectedCount + r.metrics.oldPositionProtectedCount,
+          cooldownBlockedSignals:
+            acc.cooldownBlockedSignals + r.metrics.cooldownBlockedSignals,
         }),
         {
           partialTpTriggerCount: 0,
           highVolBlockedSignals: 0,
           highVolTightenCount: 0,
           oldPositionProtectedCount: 0,
+          cooldownBlockedSignals: 0,
         }
       );
 
@@ -502,10 +534,13 @@ export function runBacktestComparison(
   for (const pt of refCurve) counts[pt.regime]++;
   const totalPts = Math.max(1, refCurve.length);
 
+  const sigGroupSize = getSignalGroupSize(config.signalTimeframe);
   return {
     symbolLabel,
     macroTimeframe: config.macroTimeframe,
-    barsCount15m: refCurve.length,
+    signalTimeframe: config.signalTimeframe || '15m',
+    barsCount15m: refCurve.length * sigGroupSize,
+    signalBarsCount: refCurve.length,
     startTime: refCurve[0]?.timestamp ?? 0,
     endTime: refCurve[refCurve.length - 1]?.timestamp ?? 0,
     regimeDistribution: {

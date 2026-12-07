@@ -166,8 +166,8 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
     },
     {
       key: 'RANGING',
-      title: '宽幅震荡 · 布林回归',
-      subtitle: `ADX<${config.adxRangeThreshold} · 上下轨+RSI固定止盈`,
+      title: '宽幅震荡 · 空仓观望',
+      subtitle: `ADX<${config.adxRangeThreshold} · 震荡空仓 / 放量突破顺均线直通`,
       count: counts.RANGING,
       border: 'border-amber-500/30 hover:border-amber-500/55',
       text: 'text-amber-300',
