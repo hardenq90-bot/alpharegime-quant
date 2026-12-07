@@ -15,10 +15,19 @@ const CLIENT_ID_KEY = 'alpharegime_client_id_v1';
 
 export type CloudSyncStateKind =
   | 'IDLE'
+  | 'HYDRATING'
   | 'SYNCING'
   | 'SYNCED'
+  | 'GUARD_BLOCKED'
   | 'PERMISSION_ERROR'
   | 'OFFLINE';
+
+export type GuardBlockReason =
+  | 'HYDRATION_LOCK'
+  | 'PRECHECK_FAILED'
+  | 'SCAN_COUNT_REGRESSION'
+  | 'TRADES_WIPED'
+  | 'STALE_UPDATED_AT';
 
 export interface CloudSyncStatus {
   kind: CloudSyncStateKind;
@@ -26,6 +35,45 @@ export interface CloudSyncStatus {
   detail: string | null;
   lastSyncedAt: number | null;
   lastDirection: 'PULL' | 'PUSH' | 'NONE';
+}
+
+export interface OverwriteGuardResult {
+  allowed: boolean;
+  reason: GuardBlockReason | null;
+  detail: string | null;
+}
+
+export interface PushCloudOptions {
+  /** Rule 1 (Hydration Lock): MUST be true only after an initial Supabase SELECT succeeded */
+  isCloudLoaded: boolean;
+  /** The cloud updated_at timestamp that the local change was based on (for stale-write detection) */
+  baseUpdatedAt?: number;
+  /** Rule 3: ONLY true after explicit user click on "重置模拟盘" + secondary confirmation */
+  allowConfirmedReset?: boolean;
+  /** Client ID used when normalizing the pre-write cloud SELECT */
+  clientId?: string;
+  /** Optional dependency injection for unit testing pre-write cloud reads */
+  fetchCloudBeforeWrite?: () => Promise<PullCloudResult>;
+  /** Optional dependency injection for unit testing Supabase writes */
+  writeCloudRecord?: (
+    col: 'state' | 'data' | 'payload',
+    record: Record<string, unknown>
+  ) => Promise<{ error: { code?: string; message?: string } | null }>;
+}
+
+export interface PullCloudResult {
+  ok: boolean;
+  cloudDoc: PersistedPaperDoc | null;
+  status: CloudSyncStatus;
+}
+
+export interface PushCloudResult {
+  ok: boolean;
+  blocked: boolean;
+  blockReason: GuardBlockReason | null;
+  latestCloudDoc: PersistedPaperDoc | null;
+  writtenDoc: PersistedPaperDoc | null;
+  status: CloudSyncStatus;
 }
 
 export function getOrCreateClientId(): string {
@@ -41,6 +89,18 @@ export function getOrCreateClientId(): string {
   } catch {
     return `dev-${Math.random().toString(36).slice(2, 8)}`;
   }
+}
+
+export function getCanonicalScanCount(
+  doc: Pick<PersistedPaperDoc, 'scan_count' | 'account'> | null | undefined
+): number {
+  if (!doc) return 0;
+  return Math.max(
+    0,
+    Number(doc.scan_count) || 0,
+    Number(doc.account?.scan_count) || 0,
+    Number(doc.account?.total_scans) || 0
+  );
 }
 
 export function loadLocalPaperDoc(): PersistedPaperDoc | null {
@@ -101,7 +161,7 @@ export function normalizePaperDoc(
     return null;
   }
 
-  const base = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, fallbackClientId);
+  const base = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, fallbackClientId, 0);
   const accRaw = inner.account as Partial<PersistedPaperDoc['account']>;
   const updatedMs = Math.max(
     parseUpdatedAtMs(rowUpdatedAt),
@@ -119,7 +179,7 @@ export function normalizePaperDoc(
 
   const doc: PersistedPaperDoc = {
     version: Number(inner.version) || 1,
-    updated_at: updatedMs > 0 ? updatedMs : Date.now(),
+    updated_at: updatedMs > 0 ? updatedMs : 0,
     reset_epoch: Number(inner.reset_epoch) || 0,
     scan_count: resolvedScanCount,
     client_id: typeof inner.client_id === 'string' ? inner.client_id : fallbackClientId,
@@ -164,18 +224,92 @@ export function normalizePaperDoc(
 }
 
 /**
- * Pure conflict resolver: returns `'CLOUD'` when cloud record is strictly newer than local.
+ * Pure Rule 1 + Rule 2 + Rule 3 write protection evaluator.
+ *
+ * Guarantees:
+ * 1. Hydration Lock: Never allows any write before initial SELECT (`isCloudLoaded === true`).
+ * 2. Anti-Overwrite Guard (unless `allowConfirmedReset === true`):
+ *    - Blocks if local `scan_count < cloud.scan_count`.
+ *    - Blocks if local `trades` is empty while cloud `trades` is non-empty.
+ *    - Blocks if local `baseUpdatedAt` (or `local.updated_at`) is older than cloud `updated_at`.
+ * 3. Confirmed Reset: Only `allowConfirmedReset === true` (triggered after explicit user reset +
+ *    secondary confirmation) may clear `trades` and reset balance/scan_count.
+ */
+export function evaluateAntiOverwriteGuard(
+  localDoc: PersistedPaperDoc,
+  cloudDoc: PersistedPaperDoc | null,
+  options: {
+    isCloudLoaded: boolean;
+    baseUpdatedAt?: number;
+    allowConfirmedReset?: boolean;
+  }
+): OverwriteGuardResult {
+  // Rule 1: Strict Hydration Lock
+  if (!options.isCloudLoaded) {
+    return {
+      allowed: false,
+      reason: 'HYDRATION_LOCK',
+      detail: '初始化加载锁未解除：尚未成功从 Supabase 读取最新云端数据，已禁止本次写入。',
+    };
+  }
+
+  // If cloud row genuinely does not exist yet (after SELECT succeeded), allow first write
+  if (!cloudDoc) {
+    return { allowed: true, reason: null, detail: null };
+  }
+
+  // Rule 3: Explicit confirmed reset is the ONLY path allowed to wipe trades / reset scan_count
+  if (options.allowConfirmedReset === true) {
+    return { allowed: true, reason: null, detail: null };
+  }
+
+  // Rule 2a: Prevent scan_count regression
+  const localScan = getCanonicalScanCount(localDoc);
+  const cloudScan = getCanonicalScanCount(cloudDoc);
+  if (localScan < cloudScan) {
+    return {
+      allowed: false,
+      reason: 'SCAN_COUNT_REGRESSION',
+      detail: `防倒退校验已拦截写入：本地扫描次数 (${localScan}) 小于云端 (${cloudScan})，已自动刷新为云端最新数据。`,
+    };
+  }
+
+  // Rule 2b: Prevent empty local trades from wiping non-empty cloud trade history
+  const localTradeCount = Array.isArray(localDoc.trades) ? localDoc.trades.length : 0;
+  const cloudTradeCount = Array.isArray(cloudDoc.trades) ? cloudDoc.trades.length : 0;
+  if (localTradeCount === 0 && cloudTradeCount > 0) {
+    return {
+      allowed: false,
+      reason: 'TRADES_WIPED',
+      detail: `防倒退校验已拦截写入：本地成交记录为空，而云端存在 ${cloudTradeCount} 笔成交，已阻止清空并刷新云端最新数据。`,
+    };
+  }
+
+  // Rule 2c: Prevent stale local snapshot from overwriting a newer cloud updated_at
+  const cloudUpdated = cloudDoc.updated_at || 0;
+  const localUpdated = localDoc.updated_at || 0;
+  const baseUpdated =
+    options.baseUpdatedAt !== undefined ? options.baseUpdatedAt : localUpdated;
+  if (cloudUpdated > 0 && (baseUpdated < cloudUpdated || localUpdated < cloudUpdated)) {
+    return {
+      allowed: false,
+      reason: 'STALE_UPDATED_AT',
+      detail: `防倒退校验已拦截写入：云端数据已更新 (${new Date(cloudUpdated).toLocaleTimeString('zh-CN', { hour12: false })})，已拒绝旧版本覆盖并刷新界面。`,
+    };
+  }
+
+  return { allowed: true, reason: null, detail: null };
+}
+
+/**
+ * Pure conflict resolver kept for read-only reconciliation: cloud wins whenever present on pull.
  */
 export function resolveSyncConflict(
   localDoc: PersistedPaperDoc | null,
   cloudDoc: PersistedPaperDoc | null
 ): { winner: 'CLOUD' | 'LOCAL' | 'NONE'; doc: PersistedPaperDoc | null } {
   if (!localDoc && !cloudDoc) return { winner: 'NONE', doc: null };
-  if (!localDoc && cloudDoc) return { winner: 'CLOUD', doc: cloudDoc };
-  if (localDoc && !cloudDoc) return { winner: 'LOCAL', doc: localDoc };
-  if ((cloudDoc!.updated_at || 0) > (localDoc!.updated_at || 0)) {
-    return { winner: 'CLOUD', doc: cloudDoc };
-  }
+  if (cloudDoc) return { winner: 'CLOUD', doc: cloudDoc };
   return { winner: 'LOCAL', doc: localDoc };
 }
 
@@ -194,7 +328,7 @@ function classifySupabaseError(err: { code?: string; message?: string } | null):
   if (lower.includes('row-level security')) {
     return {
       kind: 'PERMISSION_ERROR',
-      label: '云端RLS待放行 (本地兜底)',
+      label: '云端RLS待放行 (只读离线)',
       detail:
         'Supabase paper_account_state 已开启 RLS 但缺少 anon 写入策略（42501），请在 SQL Editor 放行 id=default 策略或关闭 RLS',
     };
@@ -202,26 +336,23 @@ function classifySupabaseError(err: { code?: string; message?: string } | null):
   if (code === '42501' || lower.includes('permission denied')) {
     return {
       kind: 'PERMISSION_ERROR',
-      label: '云端待授权 (本地兜底)',
+      label: '云端待授权 (只读离线)',
       detail:
-        'Supabase paper_account_state 表尚未授予 anon 读写权限（42501），当前已使用 localStorage 离线兜底',
+        'Supabase paper_account_state 表尚未授予 anon 读写权限（42501），当前处于只读离线模式',
     };
   }
   return {
     kind: 'OFFLINE',
-    label: '离线兜底',
+    label: '离线只读模式',
     detail: msg,
   };
 }
 
 /**
- * Pulls `id = 'default'` from Supabase `paper_account_state`.
+ * Read-only SELECT of `id = 'default'` from Supabase `paper_account_state`.
+ * NEVER performs any INSERT, UPDATE, or UPSERT.
  */
-export async function pullPaperStateFromCloud(clientId: string): Promise<{
-  ok: boolean;
-  cloudDoc: PersistedPaperDoc | null;
-  status: CloudSyncStatus;
-}> {
+export async function pullPaperStateFromCloud(clientId: string): Promise<PullCloudResult> {
   try {
     const { data, error } = await supabase
       .from(PAPER_STATE_TABLE)
@@ -250,7 +381,7 @@ export async function pullPaperStateFromCloud(clientId: string): Promise<{
         cloudDoc: null,
         status: {
           kind: 'SYNCED',
-          label: '云端已连接 (待首次写入)',
+          label: '云端已连接 (只读)',
           detail: null,
           lastSyncedAt: Date.now(),
           lastDirection: 'PULL',
@@ -271,7 +402,7 @@ export async function pullPaperStateFromCloud(clientId: string): Promise<{
       cloudDoc: normalized,
       status: {
         kind: 'SYNCED',
-        label: '云端已同步',
+        label: '云端只读同步中',
         detail: null,
         lastSyncedAt: Date.now(),
         lastDirection: 'PULL',
@@ -283,7 +414,7 @@ export async function pullPaperStateFromCloud(clientId: string): Promise<{
       cloudDoc: null,
       status: {
         kind: 'OFFLINE',
-        label: '离线兜底',
+        label: '离线只读模式',
         detail: err instanceof Error ? err.message : '网络异常',
         lastSyncedAt: null,
         lastDirection: 'NONE',
@@ -293,27 +424,61 @@ export async function pullPaperStateFromCloud(clientId: string): Promise<{
 }
 
 /**
- * Upserts `id = 'default'` into Supabase `paper_account_state`.
- * Automatically tries canonical `state` column first and falls back to `data` / `payload`
- * if schema uses a different JSONB column name.
+ * Guarded UPSERT of `id = 'default'` into Supabase `paper_account_state`.
+ *
+ * Strictly enforces:
+ * - Rule 1 (Hydration Lock): Rejects immediately if `options.isCloudLoaded !== true`.
+ * - Rule 2 (Anti-Overwrite Guard): Performs a live pre-write SELECT from Supabase and validates
+ *   `scan_count`, `trades`, and `updated_at` BEFORE any UPSERT. If blocked, aborts write and
+ *   returns `latestCloudDoc` so the caller overwrites/refreshes the frontend UI.
+ * - Rule 3 (Confirmed Reset): Only `options.allowConfirmedReset === true` can clear trades / reset.
  */
-export async function pushPaperStateToCloud(doc: PersistedPaperDoc): Promise<{
-  ok: boolean;
-  status: CloudSyncStatus;
-}> {
-  const candidates: Array<'state' | 'data' | 'payload'> = [
-    detectedJsonColumn,
-    ...(['state', 'data', 'payload'] as const).filter((c) => c !== detectedJsonColumn),
-  ];
+export async function pushPaperStateToCloud(
+  doc: PersistedPaperDoc,
+  options: PushCloudOptions
+): Promise<PushCloudResult> {
+  // Rule 1: Hard Hydration Lock BEFORE any network traffic
+  if (!options || options.isCloudLoaded !== true) {
+    const detail = '初始化加载锁未解除：尚未从 Supabase 成功拉取数据，绝对禁止写入。';
+    return {
+      ok: false,
+      blocked: true,
+      blockReason: 'HYDRATION_LOCK',
+      latestCloudDoc: null,
+      writtenDoc: null,
+      status: {
+        kind: 'GUARD_BLOCKED',
+        label: '加载锁已拦截写入',
+        detail,
+        lastSyncedAt: null,
+        lastDirection: 'NONE',
+      },
+    };
+  }
 
-  // Ensure scan_count is synchronized across doc & account before saving
-  const canonicalScanCount = Math.max(
-    0,
-    Number(doc.scan_count) || 0,
-    Number(doc.account.scan_count) || 0,
-    Number(doc.account.total_scans) || 0
-  );
-  const syncedDoc: PersistedPaperDoc = {
+  // Rule 2: Mandatory pre-write SELECT to inspect live cloud `scan_count`, `updated_at`, `trades`
+  const prePull = options.fetchCloudBeforeWrite
+    ? await options.fetchCloudBeforeWrite()
+    : await pullPaperStateFromCloud(options.clientId ?? doc.client_id);
+
+  if (!prePull.ok) {
+    // Fail-closed: if we cannot verify live cloud state, NEVER blindly overwrite Supabase!
+    return {
+      ok: false,
+      blocked: true,
+      blockReason: 'PRECHECK_FAILED',
+      latestCloudDoc: null,
+      writtenDoc: null,
+      status: {
+        ...prePull.status,
+        detail: `写入前云端校验失败，已自动取消写入以防覆盖：${prePull.status.detail ?? prePull.status.label}`,
+      },
+    };
+  }
+
+  const liveCloud = prePull.cloudDoc;
+  const canonicalScanCount = getCanonicalScanCount(doc);
+  const candidateDoc: PersistedPaperDoc = {
     ...doc,
     scan_count: canonicalScanCount,
     account: {
@@ -322,6 +487,50 @@ export async function pushPaperStateToCloud(doc: PersistedPaperDoc): Promise<{
       total_scans: canonicalScanCount,
     },
   };
+
+  // Run Anti-Overwrite Guard against live cloud state
+  const guard = evaluateAntiOverwriteGuard(candidateDoc, liveCloud, {
+    isCloudLoaded: options.isCloudLoaded,
+    baseUpdatedAt: options.baseUpdatedAt,
+    allowConfirmedReset: options.allowConfirmedReset,
+  });
+
+  if (!guard.allowed) {
+    return {
+      ok: false,
+      blocked: true,
+      blockReason: guard.reason,
+      latestCloudDoc: liveCloud,
+      writtenDoc: null,
+      status: {
+        kind: 'GUARD_BLOCKED',
+        label: '已拦截倒退写入',
+        detail: guard.detail,
+        lastSyncedAt: Date.now(),
+        lastDirection: 'PULL',
+      },
+    };
+  }
+
+  // Advance updated_at strictly past live cloud timestamp (and bump reset_epoch on confirmed reset)
+  const finalUpdatedAt = Math.max(
+    candidateDoc.updated_at || Date.now(),
+    liveCloud ? (liveCloud.updated_at || 0) + 1 : 0
+  );
+  const finalResetEpoch = options.allowConfirmedReset
+    ? Math.max(liveCloud?.reset_epoch || 0, candidateDoc.reset_epoch || 0) + 1
+    : Math.max(liveCloud?.reset_epoch || 0, candidateDoc.reset_epoch || 0);
+
+  const syncedDoc: PersistedPaperDoc = {
+    ...candidateDoc,
+    updated_at: finalUpdatedAt,
+    reset_epoch: finalResetEpoch,
+  };
+
+  const candidates: Array<'state' | 'data' | 'payload'> = [
+    detectedJsonColumn,
+    ...(['state', 'data', 'payload'] as const).filter((c) => c !== detectedJsonColumn),
+  ];
 
   let lastErr: { code?: string; message?: string } | null = null;
 
@@ -335,24 +544,30 @@ export async function pushPaperStateToCloud(doc: PersistedPaperDoc): Promise<{
         const record: Record<string, unknown> = {
           id: PAPER_STATE_RECORD_ID,
           [col]: syncedDoc,
-          updated_at: new Date(syncedDoc.updated_at || Date.now()).toISOString(),
+          updated_at: new Date(syncedDoc.updated_at).toISOString(),
         };
         if (includeTopScan) {
           record.scan_count = canonicalScanCount;
         }
 
-        const { error } = await supabase
-          .from(PAPER_STATE_TABLE)
-          .upsert(record, { onConflict: 'id' });
+        const { error } = options.writeCloudRecord
+          ? await options.writeCloudRecord(col, record)
+          : await supabase
+              .from(PAPER_STATE_TABLE)
+              .upsert(record, { onConflict: 'id' });
 
         if (!error) {
           detectedJsonColumn = col;
           hasTopLevelScanCountCol = includeTopScan;
           return {
             ok: true,
+            blocked: false,
+            blockReason: null,
+            latestCloudDoc: syncedDoc,
+            writtenDoc: syncedDoc,
             status: {
               kind: 'SYNCED',
-              label: '云端已同步',
+              label: '云端已更新',
               detail: null,
               lastSyncedAt: Date.now(),
               lastDirection: 'PUSH',
@@ -380,6 +595,10 @@ export async function pushPaperStateToCloud(doc: PersistedPaperDoc): Promise<{
         const c = classifySupabaseError(lastErr);
         return {
           ok: false,
+          blocked: false,
+          blockReason: null,
+          latestCloudDoc: liveCloud,
+          writtenDoc: null,
           status: {
             kind: c.kind,
             label: c.label,
@@ -398,6 +617,10 @@ export async function pushPaperStateToCloud(doc: PersistedPaperDoc): Promise<{
   const c = classifySupabaseError(lastErr);
   return {
     ok: false,
+    blocked: false,
+    blockReason: null,
+    latestCloudDoc: liveCloud,
+    writtenDoc: null,
     status: {
       kind: c.kind,
       label: c.label,

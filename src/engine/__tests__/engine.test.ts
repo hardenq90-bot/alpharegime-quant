@@ -32,6 +32,10 @@ import {
   createDefaultPaperDoc,
   openPaperPosition,
 } from '../localPaperEngine.ts';
+import {
+  evaluateAntiOverwriteGuard,
+  pushPaperStateToCloud,
+} from '../../services/paperCloudSync.ts';
 
 function makeMacroIndicator(overrides: Partial<MacroIndicators> = {}): MacroIndicators {
   return {
@@ -655,4 +659,185 @@ test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, 5/5 bloc
   const sumMargin = state.positions.reduce((s, p) => s + p.isolated_margin, 0);
   const diff = Math.abs(sumMargin + state.account.available_balance - state.account.wallet_balance);
   assert.ok(diff < 1e-6, `Exact margin conservation violated: diff=${diff}`);
+});
+
+test('Supabase Sync Protection: Rule 1 Hydration Lock, Rule 2 Anti-Overwrite Guard, Rule 3 Confirmed Reset', async () => {
+  // Build a realistic cloud doc with scan_count=42 and 1 historical trade
+  let cloudDoc = createDefaultPaperDoc(1000, DEFAULT_ENGINE_CONFIG, 'cloud-runner', 1_765_000_000_000);
+  const opened = openPaperPosition(cloudDoc, {
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    rawPrice: 90000,
+    stopLoss: 88500,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    sizeMultiplier: 1.0,
+    timestampMs: 1_765_000_000_000,
+  });
+  assert.ok(opened.position);
+  const closed = closePaperPosition(opened.doc, {
+    positionId: opened.position.id,
+    rawExitPrice: 91200,
+    exitRegime: 'TRENDING',
+    closeReason: 'ATR 移动止盈',
+    closeRatio: 1.0,
+    timestampMs: 1_765_000_060_000,
+  });
+  cloudDoc = closed.doc;
+  cloudDoc.scan_count = 42;
+  cloudDoc.account.scan_count = 42;
+  cloudDoc.account.total_scans = 42;
+  cloudDoc.updated_at = 1_765_000_060_000;
+  assert.equal(cloudDoc.trades.length, 1);
+
+  let readCalls = 0;
+  let writeCalls = 0;
+  const mockFetchCloud = async () => {
+    readCalls++;
+    return {
+      ok: true,
+      cloudDoc: structuredClone(cloudDoc),
+      status: {
+        kind: 'SYNCED' as const,
+        label: '云端只读同步中',
+        detail: null,
+        lastSyncedAt: Date.now(),
+        lastDirection: 'PULL' as const,
+      },
+    };
+  };
+  const mockWriteCloud = async (_col: 'state' | 'data' | 'payload', record: Record<string, unknown>) => {
+    writeCalls++;
+    const payload = record[_col] as typeof cloudDoc;
+    cloudDoc = structuredClone(payload);
+    return { error: null };
+  };
+
+  // --- Rule 1: Hydration Lock (isCloudLoaded = false) must block immediately with 0 reads & 0 writes ---
+  const freshBlank = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, 'new-browser', 0);
+  const r1 = await pushPaperStateToCloud(freshBlank, {
+    isCloudLoaded: false,
+    fetchCloudBeforeWrite: mockFetchCloud,
+    writeCloudRecord: mockWriteCloud,
+  });
+  assert.equal(r1.ok, false);
+  assert.equal(r1.blocked, true);
+  assert.equal(r1.blockReason, 'HYDRATION_LOCK');
+  assert.equal(readCalls, 0, 'Hydration lock must reject before touching network');
+  assert.equal(writeCalls, 0, 'Hydration lock must perform 0 writes');
+
+  // --- Rule 2a: scan_count regression (local 10 < cloud 42) must block & return latestCloudDoc ---
+  const staleScanDoc = structuredClone(cloudDoc);
+  staleScanDoc.scan_count = 10;
+  staleScanDoc.account.scan_count = 10;
+  staleScanDoc.account.total_scans = 10;
+  staleScanDoc.updated_at = cloudDoc.updated_at + 5000;
+  const r2a = await pushPaperStateToCloud(staleScanDoc, {
+    isCloudLoaded: true,
+    baseUpdatedAt: cloudDoc.updated_at,
+    fetchCloudBeforeWrite: mockFetchCloud,
+    writeCloudRecord: mockWriteCloud,
+  });
+  assert.equal(r2a.ok, false);
+  assert.equal(r2a.blocked, true);
+  assert.equal(r2a.blockReason, 'SCAN_COUNT_REGRESSION');
+  assert.equal(r2a.latestCloudDoc?.scan_count, 42);
+  assert.equal(writeCalls, 0, 'scan_count regression must perform 0 writes');
+
+  // --- Rule 2b: Empty local trades wiping non-empty cloud trades must block without confirmed reset ---
+  const wipedTradesDoc = structuredClone(cloudDoc);
+  wipedTradesDoc.trades = [];
+  wipedTradesDoc.updated_at = cloudDoc.updated_at + 5000;
+  const r2b = await pushPaperStateToCloud(wipedTradesDoc, {
+    isCloudLoaded: true,
+    baseUpdatedAt: cloudDoc.updated_at,
+    allowConfirmedReset: false,
+    fetchCloudBeforeWrite: mockFetchCloud,
+    writeCloudRecord: mockWriteCloud,
+  });
+  assert.equal(r2b.ok, false);
+  assert.equal(r2b.blocked, true);
+  assert.equal(r2b.blockReason, 'TRADES_WIPED');
+  assert.equal(r2b.latestCloudDoc?.trades.length, 1);
+  assert.equal(writeCalls, 0, 'Unconfirmed empty trades must perform 0 writes');
+
+  // --- Rule 2c: Stale baseUpdatedAt (cloud updated behind frontend's back) must block ---
+  const staleTimeDoc = structuredClone(cloudDoc);
+  staleTimeDoc.account.leverage = 8;
+  staleTimeDoc.updated_at = cloudDoc.updated_at + 5000;
+  const r2c = await pushPaperStateToCloud(staleTimeDoc, {
+    isCloudLoaded: true,
+    baseUpdatedAt: cloudDoc.updated_at - 10_000,
+    fetchCloudBeforeWrite: mockFetchCloud,
+    writeCloudRecord: mockWriteCloud,
+  });
+  assert.equal(r2c.ok, false);
+  assert.equal(r2c.blocked, true);
+  assert.equal(r2c.blockReason, 'STALE_UPDATED_AT');
+  assert.equal(r2c.latestCloudDoc?.account.leverage, cloudDoc.account.leverage);
+  assert.equal(writeCalls, 0, 'Stale baseUpdatedAt must perform 0 writes');
+
+  // --- Rule 2d: Fail-closed when pre-write cloud SELECT fails ---
+  const rFailClosed = await pushPaperStateToCloud(staleTimeDoc, {
+    isCloudLoaded: true,
+    baseUpdatedAt: cloudDoc.updated_at,
+    fetchCloudBeforeWrite: async () => ({
+      ok: false,
+      cloudDoc: null,
+      status: {
+        kind: 'OFFLINE',
+        label: '离线只读模式',
+        detail: 'network error',
+        lastSyncedAt: null,
+        lastDirection: 'NONE',
+      },
+    }),
+    writeCloudRecord: mockWriteCloud,
+  });
+  assert.equal(rFailClosed.ok, false);
+  assert.equal(rFailClosed.blocked, true);
+  assert.equal(rFailClosed.blockReason, 'PRECHECK_FAILED');
+  assert.equal(writeCalls, 0);
+
+  // --- Rule 3a: Valid targeted user update (leverage 5 -> 8 on fresh base) succeeds ---
+  const targetedUpdateDoc = structuredClone(cloudDoc);
+  targetedUpdateDoc.account.leverage = 8;
+  targetedUpdateDoc.updated_at = cloudDoc.updated_at + 2000;
+  const rOk = await pushPaperStateToCloud(targetedUpdateDoc, {
+    isCloudLoaded: true,
+    baseUpdatedAt: cloudDoc.updated_at,
+    fetchCloudBeforeWrite: mockFetchCloud,
+    writeCloudRecord: mockWriteCloud,
+  });
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.blocked, false);
+  assert.equal(writeCalls, 1);
+  assert.equal(cloudDoc.account.leverage, 8);
+  assert.equal(cloudDoc.trades.length, 1, 'Targeted config update must preserve trades');
+  assert.equal(cloudDoc.scan_count, 42, 'Targeted config update must preserve scan_count');
+
+  // --- Rule 3b: Explicit secondary-confirmed reset clears trades & bumps reset_epoch ---
+  const guardBeforeConfirm = evaluateAntiOverwriteGuard(freshBlank, cloudDoc, {
+    isCloudLoaded: true,
+    allowConfirmedReset: false,
+  });
+  assert.equal(guardBeforeConfirm.allowed, false);
+
+  const prevResetEpoch = cloudDoc.reset_epoch || 0;
+  const resetDoc = createDefaultPaperDoc(5000, DEFAULT_ENGINE_CONFIG, 'user-reset', cloudDoc.updated_at + 5000);
+  const rReset = await pushPaperStateToCloud(resetDoc, {
+    isCloudLoaded: true,
+    baseUpdatedAt: cloudDoc.updated_at,
+    allowConfirmedReset: true,
+    fetchCloudBeforeWrite: mockFetchCloud,
+    writeCloudRecord: mockWriteCloud,
+  });
+  assert.equal(rReset.ok, true);
+  assert.equal(rReset.blocked, false);
+  assert.equal(writeCalls, 2);
+  assert.equal(cloudDoc.account.initial_balance, 5000);
+  assert.equal(cloudDoc.trades.length, 0);
+  assert.equal(cloudDoc.scan_count, 0);
+  assert.ok((cloudDoc.reset_epoch ?? 0) > prevResetEpoch, 'Confirmed reset must strictly advance reset_epoch');
 });

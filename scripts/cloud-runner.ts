@@ -11,7 +11,7 @@
  *    Risk Engine (<=20% / <=10% margin cap, <=5 positions, 1.5R 40% partial close + BE,
  *    2.0xATR trailing, 1.0xATR High-Vol tighten, daily -5% loss lock, liquidation guard).
  * 4. Optional async Webhook notification push for any newly opened/reduced/closed/blocked events.
- * 5. Write updated account state + latest `updated_at` + cloud run summary back to Supabase.
+ * 5. Guarded write back to Supabase (with pre-write Anti-Overwrite Guard + mid-run reset/settings reconciliation).
  */
 
 import { fetchPerpBundleWithFailover } from '../src/engine/binanceFeed.ts';
@@ -24,6 +24,7 @@ import type { MarketFeedInput, PersistedPaperDoc } from '../src/engine/localPape
 import { SYMBOL_POOL } from '../src/engine/marketSimulator.ts';
 import { DEFAULT_ENGINE_CONFIG } from '../src/engine/types.ts';
 import {
+  getCanonicalScanCount,
   pullPaperStateFromCloud,
   pushPaperStateToCloud,
 } from '../src/services/paperCloudSync.ts';
@@ -64,6 +65,38 @@ async function pushWebhookIfConfigured(
   }
 }
 
+function executeCloudScanOnDoc(
+  baseDoc: PersistedPaperDoc,
+  feeds: MarketFeedInput[],
+  exchangeSource: string | undefined
+): {
+  prevScanCount: number;
+  nextScanCount: number;
+  prevLatestAlertId: number;
+  nextDoc: PersistedPaperDoc;
+  cycle: ReturnType<typeof runLocalPaperScanCycle>;
+} {
+  const prevScanCount = getCanonicalScanCount(baseDoc);
+  const prevLatestAlertId = baseDoc.alerts[0]?.id ?? 0;
+  const engineCfg = { ...DEFAULT_ENGINE_CONFIG, ...baseDoc.engine_config };
+  const nowTs = Math.max(Date.now(), (baseDoc.updated_at || 0) + 1);
+
+  const cycle = runLocalPaperScanCycle(baseDoc, feeds, engineCfg, nowTs);
+  const nextDoc = cycle.doc;
+  const nextScanCount = prevScanCount + 1;
+  nextDoc.scan_count = nextScanCount;
+  nextDoc.account.scan_count = nextScanCount;
+  nextDoc.account.total_scans = nextScanCount;
+  nextDoc.client_id = RUNNER_CLIENT_ID;
+  nextDoc.updated_at = nowTs;
+
+  const sourceTag = exchangeSource === 'OKX_FALLBACK' ? 'OKX备用源' : 'Binance实盘';
+  const modeTag = nextDoc.account.auto_enabled ? '云端自动托管' : '云端盯盘(自动开仓暂停)';
+  nextDoc.last_scan_summary = `[${modeTag}·${sourceTag}] ${cycle.doc.last_scan_summary}`;
+
+  return { prevScanCount, nextScanCount, prevLatestAlertId, nextDoc, cycle };
+}
+
 async function main(): Promise<void> {
   const startedAt = Date.now();
   const startedIso = new Date(startedAt).toISOString();
@@ -78,15 +111,11 @@ async function main(): Promise<void> {
   }
 
   let doc: PersistedPaperDoc;
-  let prevScanCount = 0;
+  let baseUpdatedAt = 0;
   if (pullRes.cloudDoc) {
     doc = pullRes.cloudDoc;
-    prevScanCount = Math.max(
-      0,
-      Number(doc.scan_count) || 0,
-      Number(doc.account.scan_count) || 0,
-      Number(doc.account.total_scans) || 0
-    );
+    baseUpdatedAt = doc.updated_at || 0;
+    const prevScanCount = getCanonicalScanCount(doc);
     console.log(
       `[Step 1] Loaded cloud account: equity=$${doc.account.total_equity.toFixed(2)}, ` +
         `wallet=$${doc.account.wallet_balance.toFixed(2)}, positions=${doc.positions.length}/${doc.account.max_concurrent_positions}, ` +
@@ -97,7 +126,6 @@ async function main(): Promise<void> {
     console.log('[Step 1] Cloud record id="default" not found; initialized fresh $10,000 USDT account (scan_count=0).');
   }
 
-  const prevLatestAlertId = doc.alerts[0]?.id ?? 0;
   const engineCfg = { ...DEFAULT_ENGINE_CONFIG, ...doc.engine_config };
 
   // Step 2: Pull live perpetual futures market data (Binance primary, OKX automatic failover)
@@ -127,48 +155,66 @@ async function main(): Promise<void> {
   }
 
   // Step 3: Execute one complete Regime Detection + Risk Check + Position Monitoring + Auto Entry cycle
-  const nowTs = Date.now();
-  const cycle = runLocalPaperScanCycle(doc, feeds, engineCfg, nowTs);
-  const nextDoc = cycle.doc;
-  const nextScanCount = prevScanCount + 1;
-  nextDoc.scan_count = nextScanCount;
-  nextDoc.account.scan_count = nextScanCount;
-  nextDoc.account.total_scans = nextScanCount;
-  nextDoc.client_id = RUNNER_CLIENT_ID;
-  nextDoc.updated_at = nowTs;
+  let run = executeCloudScanOnDoc(doc, feeds, marketBundle.exchangeSource);
 
-  const sourceTag = marketBundle.exchangeSource === 'OKX_FALLBACK' ? 'OKX备用源' : 'Binance实盘';
-  const modeTag = nextDoc.account.auto_enabled ? '云端自动托管' : '云端盯盘(自动开仓暂停)';
-  nextDoc.last_scan_summary = `[${modeTag}·${sourceTag}] ${cycle.doc.last_scan_summary}`;
+  // Step 5 (with mid-cycle concurrency guard): Persist updated state back to Supabase
+  let pushRes = await pushPaperStateToCloud(run.nextDoc, {
+    isCloudLoaded: true,
+    baseUpdatedAt,
+    clientId: RUNNER_CLIENT_ID,
+  });
 
-  // Step 4: Dispatch webhook notifications for any newly emitted trade/risk alerts
-  const newAlerts = nextDoc.alerts.filter((a) => a.id > prevLatestAlertId).reverse();
-  if (nextDoc.account.webhook_enabled && nextDoc.account.webhook_url && newAlerts.length > 0) {
-    await pushWebhookIfConfigured(nextDoc.account.webhook_url, newAlerts);
+  // If the user explicitly edited settings or reset the account during the 2-5s market fetch, reconcile safely!
+  if (!pushRes.ok && pushRes.blocked && pushRes.latestCloudDoc) {
+    const latestCloud = pushRes.latestCloudDoc;
+    if ((latestCloud.reset_epoch || 0) > (doc.reset_epoch || 0)) {
+      console.log(
+        `[Step 5] Account reset detected mid-cycle (reset_epoch ${doc.reset_epoch || 0} -> ${latestCloud.reset_epoch}). ` +
+          `Skipping stale cloud write so user reset is preserved.`
+      );
+      return;
+    }
+
+    console.log(
+      `[Step 5] Cloud updated mid-cycle (${pushRes.blockReason}); rebasing scan on latest cloud state and retrying once...`
+    );
+    doc = latestCloud;
+    baseUpdatedAt = latestCloud.updated_at || 0;
+    run = executeCloudScanOnDoc(doc, feeds, marketBundle.exchangeSource);
+    pushRes = await pushPaperStateToCloud(run.nextDoc, {
+      isCloudLoaded: true,
+      baseUpdatedAt,
+      clientId: RUNNER_CLIENT_ID,
+    });
   }
 
-  // Step 5: Persist updated state back to Supabase `paper_account_state` (id = 'default')
-  const pushRes = await pushPaperStateToCloud(nextDoc);
   if (!pushRes.ok) {
     throw new Error(
       `Failed to write Supabase paper_account_state: [${pushRes.status.kind}] ${pushRes.status.detail ?? pushRes.status.label}`
     );
   }
 
-  const finalState = buildPaperStateResponse(nextDoc);
+  // Step 4: Dispatch webhook notifications for any newly emitted trade/risk alerts
+  const newAlerts = run.nextDoc.alerts.filter((a) => a.id > run.prevLatestAlertId).reverse();
+  if (run.nextDoc.account.webhook_enabled && run.nextDoc.account.webhook_url && newAlerts.length > 0) {
+    await pushWebhookIfConfigured(run.nextDoc.account.webhook_url, newAlerts);
+  }
+
+  const finalDoc = pushRes.writtenDoc ?? run.nextDoc;
+  const finalState = buildPaperStateResponse(finalDoc);
   const a = finalState.account;
   const elapsedMs = Date.now() - startedAt;
 
   console.log(
     `[Step 3-5] Synced to Supabase successfully in ${elapsedMs}ms!\n` +
-      `  Summary          : ${nextDoc.last_scan_summary}\n` +
+      `  Summary          : ${finalDoc.last_scan_summary}\n` +
       `  Total Equity     : $${a.total_equity.toFixed(2)} (${a.total_return_pct >= 0 ? '+' : ''}${a.total_return_pct.toFixed(2)}%)\n` +
       `  Wallet Balance   : $${a.wallet_balance.toFixed(2)}\n` +
       `  Used / Available : $${a.used_margin.toFixed(2)} / $${a.available_balance.toFixed(2)} (diff=$${Math.abs(a.used_margin + a.available_balance - a.wallet_balance).toFixed(6)})\n` +
       `  Open Positions   : ${finalState.positions.length}/${a.max_concurrent_positions}\n` +
-      `  Scan Count       : ${prevScanCount} -> ${nextScanCount} (persisted to Supabase)\n` +
-      `  Trades Executed  : opened=${cycle.opened}, partial_1.5R=${cycle.partialClosed}, closed=${cycle.closed}, total_history=${finalState.stats.total_trades}\n` +
-      `  Updated At (UTC) : ${new Date(nextDoc.updated_at).toISOString()}`
+      `  Scan Count       : ${run.prevScanCount} -> ${run.nextScanCount} (persisted to Supabase)\n` +
+      `  Trades Executed  : opened=${run.cycle.opened}, partial_1.5R=${run.cycle.partialClosed}, closed=${run.cycle.closed}, total_history=${finalState.stats.total_trades}\n` +
+      `  Updated At (UTC) : ${new Date(finalDoc.updated_at).toISOString()}`
   );
 }
 

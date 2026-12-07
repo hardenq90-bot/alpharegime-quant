@@ -1,5 +1,5 @@
 import React from 'react';
-import { RotateCcw, Shield, SlidersHorizontal, X } from 'lucide-react';
+import { CloudUpload, RotateCcw, Shield, SlidersHorizontal, X } from 'lucide-react';
 import { DEFAULT_ENGINE_CONFIG } from '../engine/types.ts';
 import type { EngineConfig, MacroTimeframe, RangeTakeProfitMode } from '../engine/types.ts';
 
@@ -7,6 +7,10 @@ interface ParameterPanelProps {
   config: EngineConfig;
   onChange: (next: EngineConfig) => void;
   onClose?: () => void;
+  hasUnsavedCloudChanges?: boolean;
+  canSaveToCloud?: boolean;
+  savingToCloud?: boolean;
+  onSaveToCloud?: () => void;
 }
 
 interface SliderFieldProps {
@@ -56,6 +60,10 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
   config,
   onChange,
   onClose,
+  hasUnsavedCloudChanges = false,
+  canSaveToCloud = false,
+  savingToCloud = false,
+  onSaveToCloud,
 }) => {
   const update = <K extends keyof EngineConfig>(key: K, val: EngineConfig[K]) => {
     const next = { ...config, [key]: val };
@@ -99,6 +107,34 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
           )}
         </div>
       </div>
+
+      {onSaveToCloud && (
+        <div className="px-4 py-2.5 border-b border-slate-800/80 bg-[#0b1019] flex items-center justify-between gap-2">
+          <span className="text-[11px] text-slate-400 leading-tight">
+            {hasUnsavedCloudChanges
+              ? '参数已本地预览（未自动写库）'
+              : '与云端托管策略参数一致'}
+          </span>
+          <button
+            type="button"
+            onClick={onSaveToCloud}
+            disabled={!canSaveToCloud || savingToCloud}
+            title={
+              !canSaveToCloud
+                ? '等待首次 Supabase 读取完成或当前写入中'
+                : '主动定向保存当前策略参数到 Supabase 云端'
+            }
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer disabled:opacity-45 shrink-0 ${
+              hasUnsavedCloudChanges
+                ? 'bg-cyan-500 text-slate-950 border-cyan-400 hover:bg-cyan-400'
+                : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
+            }`}
+          >
+            <CloudUpload className="w-3.5 h-3.5" />
+            <span>{savingToCloud ? '保存中...' : '保存参数到云端'}</span>
+          </button>
+        </div>
+      )}
 
       <div className="p-4 space-y-5 overflow-y-auto max-h-[calc(100vh-120px)]">
         {/* Section 1: Regime Detector Thresholds */}

@@ -5,11 +5,14 @@ import {
   Bot,
   CheckCircle2,
   FastForward,
+  Lock,
   Power,
   RefreshCw,
   RotateCcw,
+  Save,
   Send,
   ShieldAlert,
+  ShieldCheck,
   TrendingUp,
   Volume2,
   Wallet,
@@ -27,11 +30,12 @@ interface PaperTradingViewProps {
   paperState: PaperStateResponse | null;
   backendError: string | null;
   busyAction: string | null;
+  isCloudLoaded: boolean;
   cloudSyncStatus: CloudSyncStatus;
   onSyncNow: () => void;
   onToggleAuto: (enabled: boolean) => void;
-  onUpdateConfig: (patch: Partial<PaperAccount>) => void;
-  onResetAccount: (initialBalance: number) => void;
+  onUpdateConfig: (patch: Partial<PaperAccount>, noticeText?: string) => void;
+  onResetAccount: (initialBalance: number, confirmedReset: boolean) => void;
   onScanNow: () => void;
   onManualClose: (positionId: string) => void;
   onSendTestAlert: () => void;
@@ -53,6 +57,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
   paperState,
   backendError,
   busyAction,
+  isCloudLoaded,
   cloudSyncStatus,
   onSyncNow,
   onToggleAuto,
@@ -73,19 +78,67 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
   const [initialInput, setInitialInput] = useState<string>(
     String(acct?.initial_balance ?? 10000)
   );
+  const [leverageInput, setLeverageInput] = useState<string>(String(acct?.leverage ?? 5));
+  const [riskPctInput, setRiskPctInput] = useState<string>(
+    String(acct?.risk_per_trade_pct ?? 1.5)
+  );
+  const [maxPosInput, setMaxPosInput] = useState<string>(
+    String(acct?.max_concurrent_positions ?? 5)
+  );
+  const [maxDailyLossInput, setMaxDailyLossInput] = useState<string>(
+    String(acct?.max_daily_loss_pct ?? 5)
+  );
   const [webhookUrlInput, setWebhookUrlInput] = useState<string>(acct?.webhook_url ?? '');
+  const [resetModalOpen, setResetModalOpen] = useState<boolean>(false);
   const [hoverSnapIdx, setHoverSnapIdx] = useState<number | null>(null);
   const [notifyPerm, setNotifyPerm] = useState<string>(
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
 
-  // Keep input synced when account loads first time
+  // Keep draft form fields synced when authoritative cloud account updates
   React.useEffect(() => {
     if (acct) {
       setInitialInput(String(acct.initial_balance));
+      setLeverageInput(String(acct.leverage));
+      setRiskPctInput(String(acct.risk_per_trade_pct));
+      setMaxPosInput(String(acct.max_concurrent_positions));
+      setMaxDailyLossInput(String(acct.max_daily_loss_pct));
       setWebhookUrlInput(acct.webhook_url || '');
     }
-  }, [acct?.initial_balance, acct?.webhook_url]);
+  }, [
+    acct?.initial_balance,
+    acct?.leverage,
+    acct?.risk_per_trade_pct,
+    acct?.max_concurrent_positions,
+    acct?.max_daily_loss_pct,
+    acct?.webhook_url,
+  ]);
+
+  const writesLocked = !isCloudLoaded || busyAction !== null;
+  const pendingResetBalance = Math.max(100, Number(initialInput) || 10000);
+  const riskDraftDirty = Boolean(
+    acct &&
+      (Number(leverageInput) !== acct.leverage ||
+        Number(riskPctInput) !== acct.risk_per_trade_pct ||
+        Number(maxPosInput) !== acct.max_concurrent_positions ||
+        Number(maxDailyLossInput) !== acct.max_daily_loss_pct)
+  );
+
+  const handleSaveRiskSettings = () => {
+    const leverage = Math.max(1, Math.min(25, Math.round(Number(leverageInput) || 5)));
+    const risk_per_trade_pct = Math.max(0.2, Math.min(10, Number(riskPctInput) || 1.5));
+    const max_concurrent_positions = Math.max(1, Math.min(5, Math.round(Number(maxPosInput) || 5)));
+    const max_daily_loss_pct = Math.max(1, Math.min(30, Number(maxDailyLossInput) || 5));
+    onUpdateConfig(
+      {
+        leverage,
+        risk_per_trade_pct,
+        max_concurrent_positions,
+        max_daily_loss_pct,
+      },
+      `已保存风控参数：${leverage}× 杠杆 · 单笔风险 ${risk_per_trade_pct}% · 最大持仓 ${max_concurrent_positions} · 单日限额 -${max_daily_loss_pct}%`
+    );
+  };
 
   const requestDesktopPermission = async () => {
     if (typeof Notification === 'undefined') return;
@@ -182,7 +235,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-bold text-slate-100">
-                  全自动模拟盘交易引擎 (Isolated 逐仓 · Supabase 云端同步 + 本地兜底)
+                  全自动模拟盘交易引擎 (前端只读拉取 · 24H 云端托管 · 防覆盖保护)
                 </h2>
                 <span
                   className={`text-[11px] font-mono-num px-2 py-0.5 rounded border ${
@@ -191,7 +244,26 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                       : 'bg-slate-800 text-slate-400 border-slate-700'
                   }`}
                 >
-                  {acct.auto_enabled ? '自动托管运行中' : '自动托管已暂停'}
+                  {acct.auto_enabled ? '云端托管运行中' : '自动托管已暂停'}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded border ${
+                    isCloudLoaded
+                      ? 'bg-cyan-500/10 text-cyan-300 border-cyan-500/35'
+                      : 'bg-amber-500/15 text-amber-200 border-amber-500/40'
+                  }`}
+                >
+                  {isCloudLoaded ? (
+                    <>
+                      <ShieldCheck className="w-3 h-3" />
+                      <span>加载锁已解除 · 防倒退校验开启</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-3 h-3" />
+                      <span>加载锁生效中 (禁止写入)</span>
+                    </>
+                  )}
                 </span>
                 {acct.daily_loss_locked && (
                   <span className="text-[11px] px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 font-semibold">
@@ -212,8 +284,8 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             <button
               type="button"
               onClick={() => onToggleAuto(!acct.auto_enabled)}
-              disabled={busyAction !== null}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer border ${
+              disabled={writesLocked}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer border disabled:opacity-45 ${
                 acct.auto_enabled
                   ? 'bg-rose-500/15 text-rose-300 border-rose-500/40 hover:bg-rose-500/25'
                   : 'bg-emerald-500 text-slate-950 border-emerald-400 hover:bg-emerald-400 shadow-lg shadow-emerald-500/20'
@@ -226,8 +298,9 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             <button
               type="button"
               onClick={onScanNow}
-              disabled={busyAction !== null}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-900 text-slate-200 border border-slate-700 hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              disabled={writesLocked}
+              title="主动手动触发一次实盘信号扫描并经防倒退校验后同步云端"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-900 text-slate-200 border border-slate-700 hover:bg-slate-800 cursor-pointer disabled:opacity-45"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'scan' ? 'animate-spin' : ''}`} />
               <span>立即扫描实盘</span>
@@ -236,8 +309,8 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             <button
               type="button"
               onClick={onReplayRecent}
-              disabled={busyAction !== null || !acct.auto_enabled}
-              title="使用最近 24 小时真实 Binance 15m K 线逐根走完自动开仓、1.5R减仓保本与ATR移动止盈并同步至云端"
+              disabled={writesLocked || !acct.auto_enabled}
+              title="主动点击后使用最近 24 小时真实 Binance 15m K 线演练并经防倒退校验同步云端"
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 hover:bg-cyan-500/25 cursor-pointer disabled:opacity-40"
             >
               <FastForward className="w-3.5 h-3.5" />
@@ -245,6 +318,42 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Rule 1: Hydration Lock Banner */}
+        {!isCloudLoaded && (
+          <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0 text-amber-300" />
+              <span>
+                <strong>初始化加载锁生效（isCloudLoaded = false）</strong>：正在等待首次从 Supabase 读取最新云端账户，完成前已禁止所有写入操作，彻底杜绝空白状态或旧缓存覆盖云端。
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onSyncNow}
+              className="px-3 py-1 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-100 hover:bg-amber-500/30 cursor-pointer shrink-0 font-medium"
+            >
+              重新拉取云端
+            </button>
+          </div>
+        )}
+
+        {/* Rule 2: Anti-Overwrite Guard Intercept Banner */}
+        {cloudSyncStatus.kind === 'GUARD_BLOCKED' && cloudSyncStatus.detail && (
+          <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/40 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0 text-rose-300" />
+              <span>{cloudSyncStatus.detail}</span>
+            </div>
+            <button
+              type="button"
+              onClick={onSyncNow}
+              className="px-3 py-1 rounded-md bg-rose-500/20 border border-rose-500/40 text-rose-100 hover:bg-rose-500/30 cursor-pointer shrink-0 font-medium"
+            >
+              立即拉取最新云端
+            </button>
+          </div>
+        )}
 
         {/* Helpful Supabase Permission Hint when table needs anon GRANT/RLS */}
         {cloudSyncStatus.kind === 'PERMISSION_ERROR' && (
@@ -480,7 +589,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onManualClose(pos.id)}
-                        disabled={busyAction !== null}
+                        disabled={writesLocked}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/40 hover:bg-rose-500/30 transition-colors cursor-pointer disabled:opacity-40"
                       >
                         <XCircle className="w-3.5 h-3.5" />
@@ -632,7 +741,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             </h3>
           </div>
 
-          {/* Initial Balance + One-Click Reset */}
+          {/* Initial Balance + Reset with Mandatory Secondary Confirmation */}
           <div className="flex flex-wrap items-end gap-2 p-2.5 rounded-lg bg-[#090d14] border border-slate-800">
             <div className="flex-1 min-w-[140px]">
               <label className="text-[10px] text-slate-400 block mb-1">
@@ -649,83 +758,95 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => onUpdateConfig({ initial_balance: Math.max(100, Number(initialInput) || 10000) })}
-              className="px-3 py-1.5 rounded text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+              disabled={writesLocked}
+              onClick={() =>
+                onUpdateConfig(
+                  { initial_balance: pendingResetBalance },
+                  `初始资金目标已更新为 $${pendingResetBalance.toLocaleString()} USDT（不清空历史成交）。`
+                )
+              }
+              className="px-3 py-1.5 rounded text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer disabled:opacity-45"
             >
               保存本金
             </button>
             <button
               type="button"
-              onClick={() => onResetAccount(Math.max(100, Number(initialInput) || 10000))}
-              disabled={busyAction !== null}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded text-xs font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/40 hover:bg-rose-500/25 cursor-pointer"
+              onClick={() => setResetModalOpen(true)}
+              disabled={writesLocked}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded text-xs font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/40 hover:bg-rose-500/25 cursor-pointer disabled:opacity-45"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>一键重置模拟账户</span>
+              <span>重置模拟盘</span>
             </button>
           </div>
 
-          {/* Core Risk Numeric Inputs */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-            <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
-              <div className="text-[10px] text-slate-400">逐仓杠杆 (×)</div>
-              <input
-                type="number"
-                min={1}
-                max={25}
-                value={acct.leverage}
-                onChange={(e) =>
-                  onUpdateConfig({ leverage: Math.max(1, Math.min(25, Number(e.target.value) || 5)) })
-                }
-                className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
-              />
+          {/* Core Risk Numeric Inputs (Draft locally, explicit button triggers targeted cloud update) */}
+          <div className="space-y-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
+                <div className="text-[10px] text-slate-400">逐仓杠杆 (×)</div>
+                <input
+                  type="number"
+                  min={1}
+                  max={25}
+                  value={leverageInput}
+                  onChange={(e) => setLeverageInput(e.target.value)}
+                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
+                />
+              </div>
+              <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
+                <div className="text-[10px] text-slate-400">单笔风险 (%)</div>
+                <input
+                  type="number"
+                  min={0.2}
+                  max={10}
+                  step={0.1}
+                  value={riskPctInput}
+                  onChange={(e) => setRiskPctInput(e.target.value)}
+                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
+                />
+              </div>
+              <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
+                <div className="text-[10px] text-slate-400">最大同时持仓 (≤5)</div>
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={maxPosInput}
+                  onChange={(e) => setMaxPosInput(e.target.value)}
+                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
+                />
+              </div>
+              <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
+                <div className="text-[10px] text-slate-400">单日最大亏损%</div>
+                <input
+                  type="number"
+                  min={1}
+                  max={30}
+                  step={0.5}
+                  value={maxDailyLossInput}
+                  onChange={(e) => setMaxDailyLossInput(e.target.value)}
+                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
+                />
+              </div>
             </div>
-            <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
-              <div className="text-[10px] text-slate-400">单笔风险 (%)</div>
-              <input
-                type="number"
-                min={0.2}
-                max={10}
-                step={0.1}
-                value={acct.risk_per_trade_pct}
-                onChange={(e) =>
-                  onUpdateConfig({
-                    risk_per_trade_pct: Math.max(0.2, Math.min(10, Number(e.target.value) || 1.5)),
-                  })
-                }
-                className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
-              />
-            </div>
-            <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
-              <div className="text-[10px] text-slate-400">最大同时持仓 (≤5)</div>
-              <input
-                type="number"
-                min={1}
-                max={5}
-                value={acct.max_concurrent_positions}
-                onChange={(e) =>
-                  onUpdateConfig({
-                    max_concurrent_positions: Math.max(1, Math.min(5, Number(e.target.value) || 5)),
-                  })
-                }
-                className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
-              />
-            </div>
-            <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
-              <div className="text-[10px] text-slate-400">单日最大亏损%</div>
-              <input
-                type="number"
-                min={1}
-                max={30}
-                step={0.5}
-                value={acct.max_daily_loss_pct}
-                onChange={(e) =>
-                  onUpdateConfig({
-                    max_daily_loss_pct: Math.max(1, Math.min(30, Number(e.target.value) || 5)),
-                  })
-                }
-                className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
-              />
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-slate-500">
+                {riskDraftDirty ? '风控参数有未保存改动（点击按钮后定向更新云端）' : '修改杠杆/风控参数后点击保存按钮定向写入 Supabase'}
+              </span>
+              <button
+                type="button"
+                disabled={writesLocked || !riskDraftDirty}
+                onClick={handleSaveRiskSettings}
+                className={`inline-flex items-center gap-1 px-3 py-1 rounded text-xs font-semibold border cursor-pointer disabled:opacity-45 shrink-0 ${
+                  riskDraftDirty
+                    ? 'bg-cyan-500 text-slate-950 border-cyan-400 hover:bg-cyan-400'
+                    : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                }`}
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>保存风控参数</span>
+              </button>
             </div>
           </div>
 
@@ -739,8 +860,14 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => onUpdateConfig({ sound_enabled: !acct.sound_enabled })}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] border cursor-pointer ${
+                  disabled={writesLocked}
+                  onClick={() =>
+                    onUpdateConfig(
+                      { sound_enabled: !acct.sound_enabled },
+                      !acct.sound_enabled ? '已开启提醒提示音并同步云端' : '已关闭提醒提示音并同步云端'
+                    )
+                  }
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] border cursor-pointer disabled:opacity-45 ${
                     acct.sound_enabled
                       ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
                       : 'bg-slate-900 text-slate-500 border-slate-700'
@@ -751,6 +878,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={writesLocked}
                   onClick={
                     notifyPerm === 'granted'
                       ? () =>
@@ -759,7 +887,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                           })
                       : requestDesktopPermission
                   }
-                  className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer ${
+                  className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer disabled:opacity-45 ${
                     acct.desktop_notify_enabled && notifyPerm === 'granted'
                       ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
                       : 'bg-slate-900 text-slate-300 border-slate-700'
@@ -784,20 +912,25 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
               />
               <button
                 type="button"
+                disabled={writesLocked}
                 onClick={() =>
-                  onUpdateConfig({
-                    webhook_url: webhookUrlInput.trim(),
-                    webhook_enabled: webhookUrlInput.trim().length > 0,
-                  })
+                  onUpdateConfig(
+                    {
+                      webhook_url: webhookUrlInput.trim(),
+                      webhook_enabled: webhookUrlInput.trim().length > 0,
+                    },
+                    'Webhook 地址已定向保存至 Supabase 云端。'
+                  )
                 }
-                className="px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer whitespace-nowrap"
+                className="px-2.5 py-1 rounded text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer whitespace-nowrap disabled:opacity-45"
               >
-                保存
+                保存 Webhook
               </button>
               <button
                 type="button"
+                disabled={writesLocked}
                 onClick={onSendTestAlert}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 hover:bg-cyan-500/25 cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 hover:bg-cyan-500/25 cursor-pointer whitespace-nowrap disabled:opacity-45"
               >
                 <Send className="w-3 h-3" />
                 <span>测试提醒</span>
@@ -961,6 +1094,74 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Rule 3: Mandatory Secondary Confirmation Modal for Account Reset */}
+      {resetModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-confirm-title"
+        >
+          <div className="w-full max-w-md bg-[#0e1420] border border-rose-500/45 rounded-xl shadow-2xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-rose-500/15 border border-rose-500/40 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5 text-rose-400" />
+              </div>
+              <div>
+                <h3 id="reset-confirm-title" className="text-sm font-bold text-rose-200">
+                  二次确认：重置模拟盘账户并清空云端数据？
+                </h3>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  此操作受防误触保护，仅在您确认后才会执行。重置将清空 Supabase 云端历史成交记录（<code className="text-rose-300">trades</code>）、平掉当前持仓，并将余额与扫描计数归零重建：
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 p-3 rounded-lg bg-[#090d14] border border-slate-800 text-xs font-mono-num">
+              <div>
+                <div className="text-[10px] text-slate-500">当前云端总权益</div>
+                <div className="text-slate-100 font-bold">${acct.total_equity.toFixed(2)}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">重置后新本金</div>
+                <div className="text-cyan-300 font-bold">${pendingResetBalance.toLocaleString()} USDT</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">将清空的历史成交</div>
+                <div className="text-rose-300 font-bold">{trades.length} 笔 trades</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">将清空的持仓 / 扫描</div>
+                <div className="text-rose-300 font-bold">
+                  {positions.length} 持仓 · {acct.scan_count ?? acct.total_scans} 次扫描
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setResetModalOpen(false)}
+                className="px-3.5 py-2 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setResetModalOpen(false);
+                  onResetAccount(pendingResetBalance, true);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-rose-500 text-white hover:bg-rose-400 cursor-pointer shadow-lg shadow-rose-500/20"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>确认清空并重置模拟盘</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

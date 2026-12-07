@@ -43,6 +43,7 @@ interface HeaderBarProps {
   paperState: PaperStateResponse | null;
   paperError: string | null;
   paperBusy: boolean;
+  isCloudLoaded: boolean;
   onToggleAutoPaper: (enabled: boolean) => void;
   cloudSyncStatus: CloudSyncStatus;
   onSyncNow: () => void;
@@ -69,6 +70,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   paperState,
   paperError,
   paperBusy,
+  isCloudLoaded,
   onToggleAutoPaper,
   cloudSyncStatus,
   onSyncNow,
@@ -92,11 +94,13 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
   const statusText = paperError
     ? '模拟盘后端离线'
-    : autoOn
-      ? lastScanAgo !== null
-        ? `自动托管运行中 · 上次扫描 ${lastScanAgo} 秒前`
-        : '自动托管运行中 · 正在扫描'
-      : '自动托管已暂停';
+    : !isCloudLoaded
+      ? '云端加载中 · 写入已锁定'
+      : autoOn
+        ? lastScanAgo !== null
+          ? `云端托管运行中 · 上次扫描 ${lastScanAgo} 秒前`
+          : '云端托管运行中 · 正在同步'
+        : '自动托管已暂停';
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-800/90 bg-[#0b0f17]/95 backdrop-blur-md">
@@ -185,8 +189,9 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               role="switch"
               aria-checked={autoOn}
               aria-label="自动模拟交易开关"
-              disabled={paperBusy || Boolean(paperError)}
+              disabled={paperBusy || !isCloudLoaded || Boolean(paperError)}
               onClick={() => onToggleAutoPaper(!autoOn)}
+              title={!isCloudLoaded ? '初始化加载锁生效：等待首次 Supabase 读取完成前禁止写入' : '切换云端自动模拟交易开关'}
               className="flex items-center gap-2 cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
               <span className="text-[11px] font-semibold text-slate-200">自动模拟交易</span>
@@ -236,24 +241,26 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             </span>
           </div>
 
-          {/* Supabase Cloud Sync Status Pill + Manual "立即同步" Button */}
+          {/* Supabase Cloud Sync Status Pill + Read-Only Manual "立即同步" Button */}
           <div
             data-testid="cloud-sync-bar"
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] whitespace-nowrap ${
               cloudSyncStatus.kind === 'SYNCED'
                 ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
-                : cloudSyncStatus.kind === 'SYNCING'
+                : cloudSyncStatus.kind === 'SYNCING' || cloudSyncStatus.kind === 'HYDRATING'
                   ? 'bg-cyan-500/10 border-cyan-500/35 text-cyan-300'
-                  : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
+                  : cloudSyncStatus.kind === 'GUARD_BLOCKED'
+                    ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+                    : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
             }`}
             title={
               cloudSyncStatus.detail ??
               (cloudSyncStatus.lastSyncedAt
-                ? `最近同步: ${new Date(cloudSyncStatus.lastSyncedAt).toLocaleTimeString('zh-CN', { hour12: false })} (每 15 秒自动防冲突同步)`
-                : 'Supabase paper_account_state 云端实时同步')
+                ? `最近拉取: ${new Date(cloudSyncStatus.lastSyncedAt).toLocaleTimeString('zh-CN', { hour12: false })} (前端默认每 15 秒只读拉取 Supabase，不自动覆盖云端)`
+                : 'Supabase paper_account_state 云端只读同步')
             }
           >
-            {cloudSyncStatus.kind === 'SYNCING' ? (
+            {cloudSyncStatus.kind === 'SYNCING' || cloudSyncStatus.kind === 'HYDRATING' ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
             ) : cloudSyncStatus.kind === 'SYNCED' ? (
               <Cloud className="w-3.5 h-3.5 shrink-0" />
@@ -264,12 +271,16 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             <button
               type="button"
               onClick={onSyncNow}
-              disabled={cloudSyncStatus.kind === 'SYNCING'}
+              disabled={cloudSyncStatus.kind === 'SYNCING' || cloudSyncStatus.kind === 'HYDRATING'}
               className="ml-1 pl-1.5 border-l border-current/25 inline-flex items-center gap-1 hover:underline cursor-pointer disabled:opacity-50 font-semibold"
-              title="立即与 Supabase 云端双向同步账户状态"
+              title="立即从 Supabase 拉取最新云端状态（只读拉取，绝不覆盖云端）"
             >
               <RefreshCw
-                className={`w-3 h-3 ${cloudSyncStatus.kind === 'SYNCING' ? 'animate-spin' : ''}`}
+                className={`w-3 h-3 ${
+                  cloudSyncStatus.kind === 'SYNCING' || cloudSyncStatus.kind === 'HYDRATING'
+                    ? 'animate-spin'
+                    : ''
+                }`}
               />
               <span>立即同步</span>
             </button>

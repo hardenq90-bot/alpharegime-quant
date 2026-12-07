@@ -43,7 +43,6 @@ import {
   loadLocalPaperDoc,
   pullPaperStateFromCloud,
   pushPaperStateToCloud,
-  resolveSyncConflict,
   saveLocalPaperDoc,
 } from './services/paperCloudSync.ts';
 import type { CloudSyncStatus } from './services/paperCloudSync.ts';
@@ -181,9 +180,13 @@ async function dispatchBrowserWebhook(url: string, alert: PaperAlert): Promise<v
 export default function App() {
   const clientIdRef = useRef<string>(getOrCreateClientId());
 
-  // Hydrate pure-frontend Paper Trading state synchronously from localStorage (offline fallback).
-  // IMPORTANT: If no local cache exists yet, initialize with updated_at = 0 (placeholder) so
-  // startup pull from Supabase ALWAYS adopts the cloud account & scan_count instead of overwriting it with 0!
+  // Rule 1 (Hydration Lock): starts strictly `false` until initial Supabase SELECT succeeds.
+  // Before `isCloudLoaded === true`, ALL Supabase UPDATE / UPSERT writes are hard-blocked.
+  const [isCloudLoaded, setIsCloudLoaded] = useState<boolean>(false);
+  const isCloudLoadedRef = useRef<boolean>(false);
+
+  // Read-only initial cache for instant UI paint while waiting for Supabase hydration.
+  // NEVER written back to Supabase automatically.
   const [paperDoc, setPaperDoc] = useState<PersistedPaperDoc>(() => {
     const local = loadLocalPaperDoc();
     if (local) return local;
@@ -194,6 +197,7 @@ export default function App() {
     ...DEFAULT_ENGINE_CONFIG,
     ...paperDoc.engine_config,
   }));
+  const configDirtyRef = useRef<boolean>(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('scanner');
   const [paramsOpen, setParamsOpen] = useState<boolean>(true);
@@ -215,11 +219,12 @@ export default function App() {
   const [paperBusy, setPaperBusy] = useState<string | null>(null);
   const [toastAlerts, setToastAlerts] = useState<PaperAlert[]>([]);
   const lastSeenAlertIdRef = useRef<number>(paperDoc.alerts[0]?.id ?? 0);
+  const localToastIdRef = useRef<number>(900_000);
 
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>({
-    kind: 'SYNCING',
-    label: '同步中...',
-    detail: null,
+    kind: 'HYDRATING',
+    label: '云端加载中...',
+    detail: '初始化加载锁已生效：正在从 Supabase 读取最新状态，加载完成前禁止任何写入',
     lastSyncedAt: null,
     lastDirection: 'NONE',
   });
@@ -228,18 +233,51 @@ export default function App() {
     buildSimulatedScannerStates(config)
   );
 
-  // Refs for stable interval/async callbacks without stale closures
+  // Refs for stable async callbacks without stale closures
   const configRef = useRef<EngineConfig>(config);
   configRef.current = config;
   const paperDocRef = useRef<PersistedPaperDoc>(paperDoc);
   paperDocRef.current = paperDoc;
   const symbolStatesRef = useRef<SymbolLiveState[]>(symbolStates);
   symbolStatesRef.current = symbolStates;
-  const uploadDebounceRef = useRef<number | null>(null);
-  const cloudSyncBusyRef = useRef<boolean>(false);
-  const initialCloudPullDoneRef = useRef<boolean>(false);
+  const cloudPullBusyRef = useRef<boolean>(false);
+  const cloudWriteBusyRef = useRef<boolean>(false);
 
   const paperState = useMemo(() => buildPaperStateResponse(paperDoc), [paperDoc]);
+
+  const hasUnsavedEngineConfig = useMemo(
+    () =>
+      JSON.stringify({ ...DEFAULT_ENGINE_CONFIG, ...config }) !==
+      JSON.stringify({ ...DEFAULT_ENGINE_CONFIG, ...paperDoc.engine_config }),
+    [config, paperDoc.engine_config]
+  );
+
+  // Local transient toast (never persisted to Supabase)
+  const pushUiToast = useCallback(
+    (
+      eventType: string,
+      title: string,
+      message: string,
+      severity: PaperAlert['severity'] = 'INFO'
+    ) => {
+      const id = ++localToastIdRef.current;
+      const toast: PaperAlert = {
+        id,
+        created_at: Date.now(),
+        event_type: eventType,
+        severity,
+        symbol: 'SYSTEM',
+        title,
+        message,
+        webhook_status: 'LOCAL_ONLY',
+      };
+      setToastAlerts((prev) => [toast, ...prev].slice(0, 4));
+      window.setTimeout(() => {
+        setToastAlerts((prev) => prev.filter((item) => item.id !== id));
+      }, 7000);
+    },
+    []
+  );
 
   // Fire Desktop Notification + Sound + Toast + optional Webhook on newly emitted alerts
   const notifyNewAlerts = useCallback((doc: PersistedPaperDoc) => {
@@ -266,74 +304,18 @@ export default function App() {
     }, 7000);
   }, []);
 
-  // Debounced (1000ms) cloud upload to Supabase `paper_account_state` (id = 'default')
-  const scheduleCloudUpload = useCallback((docToUpload: PersistedPaperDoc) => {
-    if (uploadDebounceRef.current !== null) {
-      window.clearTimeout(uploadDebounceRef.current);
-    }
-    setCloudSyncStatus((prev) => ({
-      ...prev,
-      kind: 'SYNCING',
-      label: '同步中...',
-    }));
-    uploadDebounceRef.current = window.setTimeout(async () => {
-      uploadDebounceRef.current = null;
-      const latest = paperDocRef.current.updated_at >= docToUpload.updated_at
-        ? paperDocRef.current
-        : docToUpload;
-      const res = await pushPaperStateToCloud(latest);
-      setCloudSyncStatus(res.status);
-    }, 1000);
-  }, []);
-
-  // Commit any local state change: immediate localStorage save + state update + optional 1s debounced Supabase upload
-  const commitPaperDoc = useCallback(
-    (nextDoc: PersistedPaperDoc, uploadToCloud: boolean) => {
-      const tagged: PersistedPaperDoc = {
-        ...nextDoc,
-        client_id: clientIdRef.current,
-      };
-      recomputeAccountDerived(tagged);
-      paperDocRef.current = tagged;
-      setPaperDoc(tagged);
-      saveLocalPaperDoc(tagged);
-      notifyNewAlerts(tagged);
-      if (uploadToCloud) {
-        scheduleCloudUpload(tagged);
-      }
-    },
-    [notifyNewAlerts, scheduleCloudUpload]
-  );
-
-  // Adopt newer state pulled from Supabase (multi-device sync without re-uploading!)
-  const adoptCloudDoc = useCallback((cloudDoc: PersistedPaperDoc) => {
-    const curLocal = paperDocRef.current;
-    // Within the same account reset_epoch, never let scan_count regress downward on sync
-    const sameEpoch =
-      (cloudDoc.reset_epoch || 0) === (curLocal.reset_epoch || 0) &&
-      curLocal.updated_at > 0;
-    const mergedScanCount = sameEpoch
-      ? Math.max(cloudDoc.scan_count || 0, curLocal.scan_count || 0)
-      : Math.max(0, cloudDoc.scan_count || 0);
-
-    const adopted: PersistedPaperDoc = {
-      ...cloudDoc,
-      scan_count: mergedScanCount,
-      account: {
-        ...cloudDoc.account,
-        scan_count: mergedScanCount,
-        total_scans: mergedScanCount,
-      },
-    };
-    paperDocRef.current = adopted;
-    setPaperDoc(adopted);
-    saveLocalPaperDoc(adopted);
+  // Overwrite frontend state directly with authoritative cloud snapshot (READ-ONLY adoption, never pushes back)
+  const adoptCloudDoc = useCallback((cloudDoc: PersistedPaperDoc, forceSyncConfig = false) => {
+    paperDocRef.current = cloudDoc;
+    setPaperDoc(cloudDoc);
+    saveLocalPaperDoc(cloudDoc);
     lastSeenAlertIdRef.current = Math.max(
       lastSeenAlertIdRef.current,
-      adopted.alerts[0]?.id ?? 0
+      cloudDoc.alerts[0]?.id ?? 0
     );
-    if (adopted.engine_config) {
-      const mergedCfg = { ...DEFAULT_ENGINE_CONFIG, ...adopted.engine_config };
+    if (cloudDoc.engine_config && (forceSyncConfig || !configDirtyRef.current)) {
+      const mergedCfg = { ...DEFAULT_ENGINE_CONFIG, ...cloudDoc.engine_config };
+      configDirtyRef.current = false;
       setConfig(mergedCfg);
       setSymbolStates((prev) =>
         prev.map((st) =>
@@ -352,93 +334,162 @@ export default function App() {
     }
   }, []);
 
-  // Bidirectional cloud sync (used on startup, 15s anti-conflict poll, and manual "立即同步")
-  const syncWithCloud = useCallback(
-    async (pushIfLocalNewer: boolean) => {
-      if (cloudSyncBusyRef.current) return;
-      cloudSyncBusyRef.current = true;
-      setCloudSyncStatus((prev) => ({
-        ...prev,
-        kind: 'SYNCING',
-        label: '同步中...',
-      }));
+  // Rule 1 + Rule 3: Pure READ-ONLY SELECT pull from Supabase (used on startup, 15s poll, and "立即同步").
+  // NEVER executes INSERT / UPDATE / UPSERT under any circumstances!
+  const pullCloudReadOnly = useCallback(async () => {
+    if (cloudPullBusyRef.current) return;
+    cloudPullBusyRef.current = true;
+    setCloudSyncStatus((prev) => ({
+      ...prev,
+      kind: isCloudLoadedRef.current ? 'SYNCING' : 'HYDRATING',
+      label: isCloudLoadedRef.current ? '拉取云端中...' : '云端加载中...',
+    }));
 
-      try {
-        const pull = await pullPaperStateFromCloud(clientIdRef.current);
-        if (!pull.ok) {
-          setCloudSyncStatus(pull.status);
-          return;
-        }
-
-        const localDoc = paperDocRef.current;
-        const resolved = resolveSyncConflict(localDoc, pull.cloudDoc);
-
-        if (resolved.winner === 'CLOUD' && resolved.doc) {
-          adoptCloudDoc(resolved.doc);
-          setCloudSyncStatus({
-            kind: 'SYNCED',
-            label: '云端已同步',
-            detail: null,
-            lastSyncedAt: Date.now(),
-            lastDirection: 'PULL',
-          });
-        } else if (
-          pushIfLocalNewer &&
-          localDoc.updated_at > 0 &&
-          (!pull.cloudDoc || localDoc.updated_at > pull.cloudDoc.updated_at)
-        ) {
-          const pushRes = await pushPaperStateToCloud(localDoc);
-          setCloudSyncStatus(pushRes.status);
-        } else if (!pull.cloudDoc && localDoc.updated_at === 0) {
-          // Truly empty cloud AND fresh browser -> stamp initial doc and seed cloud once
-          const seeded: PersistedPaperDoc = {
-            ...localDoc,
-            updated_at: Date.now(),
-          };
-          paperDocRef.current = seeded;
-          setPaperDoc(seeded);
-          saveLocalPaperDoc(seeded);
-          const pushRes = await pushPaperStateToCloud(seeded);
-          setCloudSyncStatus(pushRes.status);
-        } else {
-          // Even when timestamps tie, sync higher cloud scan_count if present
-          if (
-            pull.cloudDoc &&
-            pull.cloudDoc.scan_count > (localDoc.scan_count || 0)
-          ) {
-            adoptCloudDoc(pull.cloudDoc);
-          }
-          setCloudSyncStatus({
-            kind: 'SYNCED',
-            label: '云端已同步',
-            detail: null,
-            lastSyncedAt: Date.now(),
-            lastDirection: 'PULL',
-          });
-        }
-      } finally {
-        initialCloudPullDoneRef.current = true;
-        cloudSyncBusyRef.current = false;
+    try {
+      const pull = await pullPaperStateFromCloud(clientIdRef.current);
+      if (!pull.ok) {
+        // Keep isCloudLoadedRef unchanged (stays false if initial hydration failed -> writes stay locked!)
+        setCloudSyncStatus(pull.status);
+        return;
       }
-    },
-    [adoptCloudDoc]
-  );
 
-  // 1. Startup Pull + 2. Every 15s Anti-Conflict Cloud Polling
+      const isInitialHydration = !isCloudLoadedRef.current;
+      if (pull.cloudDoc) {
+        adoptCloudDoc(pull.cloudDoc, isInitialHydration);
+      }
+
+      // Unlock Hydration Lock ONLY after Supabase SELECT succeeded
+      isCloudLoadedRef.current = true;
+      setIsCloudLoaded(true);
+      setCloudSyncStatus({
+        kind: 'SYNCED',
+        label: '云端只读同步中',
+        detail: null,
+        lastSyncedAt: Date.now(),
+        lastDirection: 'PULL',
+      });
+    } finally {
+      cloudPullBusyRef.current = false;
+    }
+  }, [adoptCloudDoc]);
+
+  // Rule 3: Default frontend mode is READ-ONLY PULL on mount + every 15s (zero background writes!).
   useEffect(() => {
-    void syncWithCloud(true);
+    void pullCloudReadOnly();
     const pollTimer = window.setInterval(() => {
-      // Skip polling overwrite while a local debounced push is pending
-      if (uploadDebounceRef.current !== null) return;
-      void syncWithCloud(false);
+      if (cloudWriteBusyRef.current) return;
+      void pullCloudReadOnly();
     }, 15_000);
     return () => {
       window.clearInterval(pollTimer);
-      if (uploadDebounceRef.current !== null) {
-        window.clearTimeout(uploadDebounceRef.current);
-      }
     };
-  }, [syncWithCloud]);
+  }, [pullCloudReadOnly]);
+
+  // Rule 1 + Rule 2 + Rule 3: Centralized guarded cloud write for EXPLICIT user button clicks ONLY.
+  // 1. Enforces Hydration Lock (`isCloudLoaded === true`).
+  // 2. Runs live pre-write SELECT & Anti-Overwrite Guard (`scan_count`, `trades`, `updated_at`) inside `pushPaperStateToCloud`.
+  // 3. If blocked by guard, aborts write and immediately overwrites/refreshes frontend UI with latest cloud data!
+  const executeTargetedCloudWrite = useCallback(
+    async (
+      actionTag: string,
+      buildNextDoc: (currentDoc: PersistedPaperDoc, nowTs: number) => PersistedPaperDoc | null,
+      options: {
+        allowConfirmedReset?: boolean;
+        successTitle?: string;
+        successMessage?: string;
+      } = {}
+    ): Promise<boolean> => {
+      if (!isCloudLoadedRef.current) {
+        const msg = '初始化加载锁生效：正在等待首次 Supabase 读取完成，已禁止写入操作。';
+        setCloudSyncStatus((prev) => ({
+          ...prev,
+          kind: 'GUARD_BLOCKED',
+          label: '加载锁拦截写入',
+          detail: msg,
+        }));
+        pushUiToast('HYDRATION_LOCK', '已拦截写入 (初始化加载锁)', msg, 'CRITICAL');
+        return false;
+      }
+
+      if (cloudWriteBusyRef.current) return false;
+      cloudWriteBusyRef.current = true;
+      setPaperBusy(actionTag);
+      setCloudSyncStatus((prev) => ({
+        ...prev,
+        kind: 'SYNCING',
+        label: '校验并写入云端...',
+      }));
+
+      try {
+        const baseDoc = paperDocRef.current;
+        const baseUpdatedAt = baseDoc.updated_at || 0;
+        const nowTs = Math.max(Date.now(), baseUpdatedAt + 1);
+        const candidate = buildNextDoc(baseDoc, nowTs);
+        if (!candidate) {
+          setCloudSyncStatus({
+            kind: 'SYNCED',
+            label: '云端只读同步中',
+            detail: null,
+            lastSyncedAt: Date.now(),
+            lastDirection: 'PULL',
+          });
+          return false;
+        }
+
+        const tagged: PersistedPaperDoc = {
+          ...candidate,
+          updated_at: Math.max(candidate.updated_at || nowTs, baseUpdatedAt + 1),
+          client_id: clientIdRef.current,
+        };
+        recomputeAccountDerived(tagged);
+
+        const res = await pushPaperStateToCloud(tagged, {
+          isCloudLoaded: isCloudLoadedRef.current,
+          baseUpdatedAt,
+          allowConfirmedReset: Boolean(options.allowConfirmedReset),
+          clientId: clientIdRef.current,
+        });
+
+        if (!res.ok) {
+          if (res.blocked && res.latestCloudDoc) {
+            // Rule 2: Overwrite frontend UI with latest cloud data immediately when write is blocked!
+            adoptCloudDoc(res.latestCloudDoc, false);
+            pushUiToast(
+              res.blockReason ?? 'GUARD_BLOCKED',
+              '防倒退校验已拦截本次写入',
+              res.status.detail ?? '检测到云端数据更新，已改用云端最新数据刷新界面，请确认后重试。',
+              'CRITICAL'
+            );
+          } else {
+            pushUiToast(
+              'CLOUD_WRITE_FAILED',
+              '云端定向更新失败',
+              res.status.detail ?? res.status.label,
+              'CRITICAL'
+            );
+          }
+          setCloudSyncStatus(res.status);
+          return false;
+        }
+
+        const committed = res.writtenDoc ?? tagged;
+        paperDocRef.current = committed;
+        setPaperDoc(committed);
+        saveLocalPaperDoc(committed);
+        notifyNewAlerts(committed);
+        setCloudSyncStatus(res.status);
+
+        if (options.successTitle && options.successMessage) {
+          pushUiToast('CLOUD_UPDATE_OK', options.successTitle, options.successMessage, 'SUCCESS');
+        }
+        return true;
+      } finally {
+        cloudWriteBusyRef.current = false;
+        setPaperBusy(null);
+      }
+    },
+    [adoptCloudDoc, notifyNewAlerts, pushUiToast]
+  );
 
   // Helper: convert current scanner SymbolLiveState[] into MarketFeedInput[]
   const buildFeedsFromSymbols = useCallback(
@@ -452,35 +503,9 @@ export default function App() {
     []
   );
 
-  // Pure-frontend Auto-Execution Loop (scans every scan_interval_sec, default 10s).
-  // Waits until startup cloud pull completes so a fresh browser never overwrites Supabase scan_count with 0!
-  const executePaperTick = useCallback(
-    (statesToScan?: SymbolLiveState[], forceSyncScanCount = false) => {
-      if (!initialCloudPullDoneRef.current && !forceSyncScanCount) return;
-      const list = statesToScan ?? symbolStatesRef.current;
-      if (list.length === 0) return;
-      const feeds = buildFeedsFromSymbols(list);
-      const res = runLocalPaperScanCycle(paperDocRef.current, feeds, configRef.current);
-      // Persist updated scan_count & updated_at on every completed scan and sync (1s debounced) to Supabase!
-      res.doc.updated_at = Date.now();
-      commitPaperDoc(res.doc, true);
-    },
-    [buildFeedsFromSymbols, commitPaperDoc]
-  );
-
-  useEffect(() => {
-    const intervalSec = Math.max(5, Math.min(60, paperDoc.account.scan_interval_sec || 10));
-    const timer = window.setInterval(() => {
-      const cur = paperDocRef.current;
-      if (cur.account.auto_enabled || cur.positions.length > 0) {
-        executePaperTick();
-      }
-    }, intervalSec * 1000);
-    return () => window.clearInterval(timer);
-  }, [paperDoc.account.scan_interval_sec, executePaperTick]);
-
-  // Live Binance Scanner sync (every 20s) + immediately refresh paper mark prices
-  const syncBinanceLive = useCallback(async () => {
+  // Live Binance Scanner sync (every 20s) — strictly updates Scanner UI ONLY.
+  // Rule 3: NEVER triggers auto paper trading or writes to Supabase on timer/render!
+  const syncBinanceLive = useCallback(async (): Promise<SymbolLiveState[] | null> => {
     setFeedStatus((prev) => ({
       ...prev,
       mode: 'BINANCE_LIVE',
@@ -530,9 +555,7 @@ export default function App() {
         error: null,
         syncedSymbols: bundle.syncedCount,
       });
-
-      // Run a paper scan tick against freshly fetched live Binance prices
-      executePaperTick(nextStates);
+      return nextStates;
     } catch (err) {
       setFeedStatus((prev) => ({
         ...prev,
@@ -540,8 +563,9 @@ export default function App() {
         loading: false,
         error: err instanceof Error ? err.message : '网络异常',
       }));
+      return null;
     }
-  }, [executePaperTick]);
+  }, []);
 
   useEffect(() => {
     if (dataSource !== 'BINANCE_LIVE') return;
@@ -552,201 +576,238 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [dataSource, syncBinanceLive]);
 
-  // ---------- Paper Trading User Actions (all auto-persist + 1s debounced Supabase upload!) ----------
+  // ---------- Explicit User Button Actions (ONLY authorized paths to update Supabase!) ----------
 
   const handleToggleAutoPaper = useCallback(
     (enabled: boolean) => {
-      const ts = Date.now();
-      const cur = paperDocRef.current;
-      const nextId = Math.max(cur.next_alert_id || 1, (cur.alerts[0]?.id ?? 0) + 1);
-      const alert: PaperAlert = {
-        id: nextId,
-        created_at: ts,
-        event_type: 'AUTO_TOGGLE',
-        severity: 'INFO',
-        symbol: 'SYSTEM',
-        title: enabled ? '自动模拟交易已开启' : '自动模拟交易已暂停',
-        message: enabled
-          ? '已开启自动托管循环，所有交易变更将自动同步至 Supabase 云端。'
-          : '自动开平仓已暂停，您仍可随时手动市价平仓。',
-        webhook_status: 'LOCAL_ONLY',
-      };
-      const nextDoc: PersistedPaperDoc = {
-        ...cur,
-        updated_at: ts,
-        next_alert_id: nextId + 1,
-        account: { ...cur.account, auto_enabled: enabled },
-        alerts: [alert, ...cur.alerts].slice(0, 100),
-      };
-      commitPaperDoc(nextDoc, true);
-      if (enabled) {
-        executePaperTick();
-      }
+      void executeTargetedCloudWrite('toggle-auto', (cur, ts) => {
+        const nextId = Math.max(cur.next_alert_id || 1, (cur.alerts[0]?.id ?? 0) + 1);
+        const alert: PaperAlert = {
+          id: nextId,
+          created_at: ts,
+          event_type: 'AUTO_TOGGLE',
+          severity: 'INFO',
+          symbol: 'SYSTEM',
+          title: enabled ? '自动模拟交易已开启' : '自动模拟交易已暂停',
+          message: enabled
+            ? '云端 24H 自动托管已开启（由 GitHub Actions 每 5 分钟扫描执行，前端保持只读同步防冲突）。'
+            : '自动开仓已暂停，您仍可随时在界面手动市价平仓。',
+          webhook_status: 'LOCAL_ONLY',
+        };
+        return {
+          ...cur,
+          updated_at: ts,
+          next_alert_id: nextId + 1,
+          account: { ...cur.account, auto_enabled: enabled },
+          alerts: [alert, ...cur.alerts].slice(0, 100),
+        };
+      });
     },
-    [commitPaperDoc, executePaperTick]
+    [executeTargetedCloudWrite]
   );
 
   const handleUpdatePaperConfig = useCallback(
-    (patch: Partial<PaperAccount>) => {
-      const ts = Date.now();
-      const cur = paperDocRef.current;
-      const safePatch = { ...patch };
-      if (safePatch.max_position_margin_pct !== undefined) {
-        safePatch.max_position_margin_pct = Math.min(20, Math.max(5, safePatch.max_position_margin_pct));
-      }
-      if (safePatch.max_concurrent_positions !== undefined) {
-        safePatch.max_concurrent_positions = Math.min(5, Math.max(1, Math.round(safePatch.max_concurrent_positions)));
-      }
-      const nextAcct: PaperAccount = { ...cur.account, ...safePatch };
-      let nextSnapshots = cur.equity_snapshots;
-      if (
-        safePatch.initial_balance !== undefined &&
-        cur.positions.length === 0 &&
-        cur.trades.length === 0
-      ) {
-        nextAcct.wallet_balance = safePatch.initial_balance;
-        nextAcct.daily_start_equity = safePatch.initial_balance;
-        nextSnapshots = [
-          {
-            id: 1,
-            timestamp: ts,
-            total_equity: safePatch.initial_balance,
-            wallet_balance: safePatch.initial_balance,
-            unrealized_pnl: 0,
-            used_margin: 0,
-            open_positions_count: 0,
-          },
-        ];
-      }
-      commitPaperDoc(
-        {
-          ...cur,
-          updated_at: ts,
-          account: nextAcct,
-          equity_snapshots: nextSnapshots,
+    (patch: Partial<PaperAccount>, noticeText?: string) => {
+      void executeTargetedCloudWrite(
+        'update-config',
+        (cur, ts) => {
+          const safePatch = { ...patch };
+          if (safePatch.max_position_margin_pct !== undefined) {
+            safePatch.max_position_margin_pct = Math.min(20, Math.max(5, safePatch.max_position_margin_pct));
+          }
+          if (safePatch.max_concurrent_positions !== undefined) {
+            safePatch.max_concurrent_positions = Math.min(
+              5,
+              Math.max(1, Math.round(safePatch.max_concurrent_positions))
+            );
+          }
+          const nextAcct: PaperAccount = { ...cur.account, ...safePatch };
+          let nextSnapshots = cur.equity_snapshots;
+          if (
+            safePatch.initial_balance !== undefined &&
+            cur.positions.length === 0 &&
+            cur.trades.length === 0
+          ) {
+            nextAcct.wallet_balance = safePatch.initial_balance;
+            nextAcct.daily_start_equity = safePatch.initial_balance;
+            nextSnapshots = [
+              {
+                id: 1,
+                timestamp: ts,
+                total_equity: safePatch.initial_balance,
+                wallet_balance: safePatch.initial_balance,
+                unrealized_pnl: 0,
+                used_margin: 0,
+                open_positions_count: 0,
+              },
+            ];
+          }
+          return {
+            ...cur,
+            updated_at: ts,
+            account: nextAcct,
+            equity_snapshots: nextSnapshots,
+          };
         },
-        true
+        {
+          successTitle: '定向配置已同步云端',
+          successMessage: noticeText ?? '账户风控/通知配置已校验通过并保存至 Supabase。',
+        }
       );
     },
-    [commitPaperDoc]
+    [executeTargetedCloudWrite]
   );
 
+  // Rule 3: ONLY explicit click on "重置模拟盘" + secondary confirmation (`confirmedReset === true`)
+  // is allowed to clear `trades` and reset balance!
   const handleResetPaperAccount = useCallback(
-    (initialBalance: number) => {
-      const cur = paperDocRef.current;
-      const fresh = createDefaultPaperDoc(initialBalance, configRef.current, clientIdRef.current);
-      // Preserve user's toggle, leverage, fee/slippage & webhook settings across reset
-      fresh.account = {
-        ...fresh.account,
-        auto_enabled: cur.account.auto_enabled,
-        leverage: cur.account.leverage,
-        risk_per_trade_pct: cur.account.risk_per_trade_pct,
-        max_position_margin_pct: Math.min(20, cur.account.max_position_margin_pct),
-        max_concurrent_positions: Math.min(5, cur.account.max_concurrent_positions),
-        max_daily_loss_pct: cur.account.max_daily_loss_pct,
-        taker_fee_rate: cur.account.taker_fee_rate,
-        slippage_rate: cur.account.slippage_rate,
-        webhook_enabled: cur.account.webhook_enabled,
-        webhook_url: cur.account.webhook_url,
-        sound_enabled: cur.account.sound_enabled,
-        desktop_notify_enabled: cur.account.desktop_notify_enabled,
-      };
-      fresh.alerts = [
-        {
-          id: 1,
-          created_at: fresh.updated_at,
-          event_type: 'ACCOUNT_RESET',
-          severity: 'INFO',
-          symbol: 'ACCOUNT',
-          title: '模拟盘账户已重置',
-          message: `虚拟资金池已重置为 $${fresh.account.initial_balance.toFixed(2)} USDT，已同步更新云端状态。`,
-          webhook_status: 'LOCAL_ONLY',
+    (initialBalance: number, confirmedReset: boolean) => {
+      if (!confirmedReset) {
+        pushUiToast(
+          'RESET_BLOCKED',
+          '重置操作已拦截',
+          '必须在二次确认弹窗中主动确认后，才允许清空成交历史并重置余额。',
+          'CRITICAL'
+        );
+        return;
+      }
+      void executeTargetedCloudWrite(
+        'reset-account',
+        (cur, ts) => {
+          const fresh = createDefaultPaperDoc(initialBalance, configRef.current, clientIdRef.current, ts);
+          fresh.reset_epoch = (cur.reset_epoch || 0) + 1;
+          // Preserve user's toggle, leverage, fee/slippage & webhook settings across reset
+          fresh.account = {
+            ...fresh.account,
+            auto_enabled: cur.account.auto_enabled,
+            leverage: cur.account.leverage,
+            risk_per_trade_pct: cur.account.risk_per_trade_pct,
+            max_position_margin_pct: Math.min(20, cur.account.max_position_margin_pct),
+            max_concurrent_positions: Math.min(5, cur.account.max_concurrent_positions),
+            max_daily_loss_pct: cur.account.max_daily_loss_pct,
+            taker_fee_rate: cur.account.taker_fee_rate,
+            slippage_rate: cur.account.slippage_rate,
+            webhook_enabled: cur.account.webhook_enabled,
+            webhook_url: cur.account.webhook_url,
+            sound_enabled: cur.account.sound_enabled,
+            desktop_notify_enabled: cur.account.desktop_notify_enabled,
+          };
+          fresh.alerts = [
+            {
+              id: 1,
+              created_at: ts,
+              event_type: 'ACCOUNT_RESET',
+              severity: 'INFO',
+              symbol: 'ACCOUNT',
+              title: '模拟盘账户已重置 (二次确认)',
+              message: `虚拟资金池已重置为 $${fresh.account.initial_balance.toFixed(2)} USDT，已清空成交历史并同步云端。`,
+              webhook_status: 'LOCAL_ONLY',
+            },
+          ];
+          fresh.next_alert_id = 2;
+          lastSeenAlertIdRef.current = 0;
+          return fresh;
         },
-      ];
-      fresh.next_alert_id = 2;
-      lastSeenAlertIdRef.current = 0;
-      commitPaperDoc(fresh, true);
+        {
+          allowConfirmedReset: true,
+          successTitle: '模拟盘已重置',
+          successMessage: `余额已重置为 $${initialBalance.toLocaleString()} USDT 并同步 Supabase。`,
+        }
+      );
     },
-    [commitPaperDoc]
+    [executeTargetedCloudWrite, pushUiToast]
   );
 
+  // Explicit manual "立即扫描实盘" button click (never triggered by timers!)
   const handlePaperScanNow = useCallback(async () => {
+    if (!isCloudLoadedRef.current) {
+      pushUiToast(
+        'HYDRATION_LOCK',
+        '已拦截手动扫描 (初始化加载锁)',
+        '正在等待首次 Supabase 读取完成，请稍候再试。',
+        'CRITICAL'
+      );
+      return;
+    }
     setPaperBusy('scan');
+    let list = symbolStatesRef.current;
     try {
       if (dataSource === 'BINANCE_LIVE') {
-        await syncBinanceLive();
-      } else {
-        executePaperTick(undefined, true);
+        const fetched = await syncBinanceLive();
+        if (fetched && fetched.length > 0) {
+          list = fetched;
+        }
       }
     } finally {
       setPaperBusy(null);
     }
-  }, [dataSource, syncBinanceLive, executePaperTick]);
+
+    if (list.length === 0) return;
+    await executeTargetedCloudWrite('scan', (cur, ts) => {
+      const feeds = buildFeedsFromSymbols(list);
+      const res = runLocalPaperScanCycle(cur, feeds, configRef.current, ts);
+      res.doc.updated_at = ts;
+      return res.doc;
+    });
+  }, [dataSource, syncBinanceLive, buildFeedsFromSymbols, executeTargetedCloudWrite, pushUiToast]);
 
   const handleManualClosePaper = useCallback(
     (positionId: string) => {
-      const cur = paperDocRef.current;
-      const pos = cur.positions.find((p) => p.id === positionId);
-      if (!pos) return;
-      const liveSym = symbolStatesRef.current.find((s) => s.profile.symbol === pos.symbol);
-      const exitPrice =
-        liveSym?.candles15m[liveSym.candles15m.length - 1]?.close ?? pos.mark_price;
-      const exitRegime = liveSym?.activeRegime.regime ?? pos.last_observed_regime;
+      void executeTargetedCloudWrite('manual-close', (cur, ts) => {
+        const pos = cur.positions.find((p) => p.id === positionId);
+        if (!pos) return null;
+        const liveSym = symbolStatesRef.current.find((s) => s.profile.symbol === pos.symbol);
+        const exitPrice =
+          liveSym?.candles15m[liveSym.candles15m.length - 1]?.close ?? pos.mark_price;
+        const exitRegime = liveSym?.activeRegime.regime ?? pos.last_observed_regime;
 
-      const { doc } = closePaperPosition(cur, {
-        positionId,
-        rawExitPrice: exitPrice,
-        exitRegime,
-        closeReason: '手动市价平仓',
-        closeRatio: 1.0,
+        const { doc } = closePaperPosition(cur, {
+          positionId,
+          rawExitPrice: exitPrice,
+          exitRegime,
+          closeReason: '手动市价平仓',
+          closeRatio: 1.0,
+          timestampMs: ts,
+        });
+        doc.updated_at = ts;
+        return doc;
       });
-      commitPaperDoc(doc, true);
     },
-    [commitPaperDoc]
+    [executeTargetedCloudWrite]
   );
 
   const handleSendTestAlert = useCallback(() => {
-    const ts = Date.now();
-    const cur = paperDocRef.current;
-    const nextId = Math.max(cur.next_alert_id || 1, (cur.alerts[0]?.id ?? 0) + 1);
-    const testAlert: PaperAlert = {
-      id: nextId,
-      created_at: ts,
-      event_type: 'TEST_NOTIFICATION',
-      severity: 'INFO',
-      symbol: 'SYSTEM',
-      title: 'AlphaRegime 提醒通道测试',
-      message: '桌面弹窗、提示音与远程 Webhook 联动通道已就绪。',
-      webhook_status: cur.account.webhook_enabled && cur.account.webhook_url ? 'SENT' : 'LOCAL_ONLY',
-    };
-    commitPaperDoc(
-      {
+    void executeTargetedCloudWrite('test-alert', (cur, ts) => {
+      const nextId = Math.max(cur.next_alert_id || 1, (cur.alerts[0]?.id ?? 0) + 1);
+      const testAlert: PaperAlert = {
+        id: nextId,
+        created_at: ts,
+        event_type: 'TEST_NOTIFICATION',
+        severity: 'INFO',
+        symbol: 'SYSTEM',
+        title: 'AlphaRegime 提醒通道测试',
+        message: '桌面弹窗、提示音与远程 Webhook 联动通道已就绪。',
+        webhook_status: cur.account.webhook_enabled && cur.account.webhook_url ? 'SENT' : 'LOCAL_ONLY',
+      };
+      return {
         ...cur,
         updated_at: ts,
         next_alert_id: nextId + 1,
         alerts: [testAlert, ...cur.alerts].slice(0, 100),
-      },
-      true
-    );
-  }, [commitPaperDoc]);
+      };
+    });
+  }, [executeTargetedCloudWrite]);
 
   const handleReplayRecent = useCallback(() => {
-    setPaperBusy('replay');
-    try {
+    void executeTargetedCloudWrite('replay', (cur, ts) => {
       const feeds = buildFeedsFromSymbols(symbolStatesRef.current);
-      const res = replayRecentLocalPaperWindow(
-        paperDocRef.current,
-        feeds,
-        configRef.current,
-        96
-      );
-      commitPaperDoc(res.doc, true);
-    } finally {
-      setPaperBusy(null);
-    }
-  }, [buildFeedsFromSymbols, commitPaperDoc]);
+      const res = replayRecentLocalPaperWindow(cur, feeds, configRef.current, 96);
+      res.doc.updated_at = ts;
+      return res.doc;
+    });
+  }, [buildFeedsFromSymbols, executeTargetedCloudWrite]);
 
-  // ---------- Scanner & Parameter Controls ----------
+  // ---------- Scanner & Parameter Controls (Local preview; explicit button saves to cloud!) ----------
 
   const handleChangeDataSource = useCallback((nextMode: DataSourceMode) => {
     setDataSource(nextMode);
@@ -766,36 +827,44 @@ export default function App() {
     }
   }, []);
 
-  const handleConfigChange = useCallback(
-    (nextConfig: EngineConfig) => {
-      setConfig(nextConfig);
-      setSymbolStates((prev) =>
-        prev.map((st) =>
-          evaluateSymbolLiveState(
-            st.profile,
-            st.candles15m,
-            nextConfig,
-            st.position,
-            st.closedTrades,
-            st.events,
-            false,
-            st.priceChange24hPct
-          )
+  // Adjusting sliders/timeframe updates local scanner & backtest preview ONLY (zero Supabase write!)
+  const handleConfigChange = useCallback((nextConfig: EngineConfig) => {
+    configDirtyRef.current = true;
+    setConfig(nextConfig);
+    setSymbolStates((prev) =>
+      prev.map((st) =>
+        evaluateSymbolLiveState(
+          st.profile,
+          st.candles15m,
+          nextConfig,
+          st.position,
+          st.closedTrades,
+          st.events,
+          false,
+          st.priceChange24hPct
         )
-      );
-      // Persist strategy/regime parameters into shared cloud state (1s debounced)
-      const cur = paperDocRef.current;
-      commitPaperDoc(
-        {
-          ...cur,
-          updated_at: Date.now(),
-          engine_config: nextConfig,
-        },
-        true
-      );
-    },
-    [commitPaperDoc]
-  );
+      )
+    );
+  }, []);
+
+  // Explicit "保存策略参数到云端" button click -> targeted engine_config update through guards!
+  const handleSaveEngineConfigToCloud = useCallback(async () => {
+    const ok = await executeTargetedCloudWrite(
+      'save-engine-config',
+      (cur, ts) => ({
+        ...cur,
+        updated_at: ts,
+        engine_config: { ...configRef.current },
+      }),
+      {
+        successTitle: '策略参数已保存至云端',
+        successMessage: '云端 24H 自动托管将在下次扫描周期应用最新策略参数。',
+      }
+    );
+    if (ok) {
+      configDirtyRef.current = false;
+    }
+  }, [executeTargetedCloudWrite]);
 
   const advanceBars = useCallback(
     (
@@ -948,9 +1017,10 @@ export default function App() {
         paperState={paperState}
         paperError={null}
         paperBusy={paperBusy !== null}
+        isCloudLoaded={isCloudLoaded}
         onToggleAutoPaper={handleToggleAutoPaper}
         cloudSyncStatus={cloudSyncStatus}
-        onSyncNow={() => void syncWithCloud(true)}
+        onSyncNow={() => void pullCloudReadOnly()}
       />
 
       {/* Floating Live Alert Toasts */}
@@ -1026,8 +1096,9 @@ export default function App() {
                 paperState={paperState}
                 backendError={null}
                 busyAction={paperBusy}
+                isCloudLoaded={isCloudLoaded}
                 cloudSyncStatus={cloudSyncStatus}
-                onSyncNow={() => void syncWithCloud(true)}
+                onSyncNow={() => void pullCloudReadOnly()}
                 onToggleAuto={handleToggleAutoPaper}
                 onUpdateConfig={handleUpdatePaperConfig}
                 onResetAccount={handleResetPaperAccount}
@@ -1044,6 +1115,10 @@ export default function App() {
               config={config}
               onChange={handleConfigChange}
               onClose={() => setParamsOpen(false)}
+              hasUnsavedCloudChanges={hasUnsavedEngineConfig}
+              canSaveToCloud={isCloudLoaded && paperBusy === null}
+              savingToCloud={paperBusy === 'save-engine-config'}
+              onSaveToCloud={() => void handleSaveEngineConfigToCloud()}
             />
           )}
         </div>
