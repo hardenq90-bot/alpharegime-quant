@@ -181,13 +181,13 @@ async function dispatchBrowserWebhook(url: string, alert: PaperAlert): Promise<v
 export default function App() {
   const clientIdRef = useRef<string>(getOrCreateClientId());
 
-  // Hydrate pure-frontend Paper Trading state synchronously from localStorage (offline fallback)
+  // Hydrate pure-frontend Paper Trading state synchronously from localStorage (offline fallback).
+  // IMPORTANT: If no local cache exists yet, initialize with updated_at = 0 (placeholder) so
+  // startup pull from Supabase ALWAYS adopts the cloud account & scan_count instead of overwriting it with 0!
   const [paperDoc, setPaperDoc] = useState<PersistedPaperDoc>(() => {
     const local = loadLocalPaperDoc();
     if (local) return local;
-    const fresh = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, clientIdRef.current);
-    saveLocalPaperDoc(fresh);
-    return fresh;
+    return createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, clientIdRef.current, 0);
   });
 
   const [config, setConfig] = useState<EngineConfig>(() => ({
@@ -237,6 +237,7 @@ export default function App() {
   symbolStatesRef.current = symbolStates;
   const uploadDebounceRef = useRef<number | null>(null);
   const cloudSyncBusyRef = useRef<boolean>(false);
+  const initialCloudPullDoneRef = useRef<boolean>(false);
 
   const paperState = useMemo(() => buildPaperStateResponse(paperDoc), [paperDoc]);
 
@@ -306,15 +307,33 @@ export default function App() {
 
   // Adopt newer state pulled from Supabase (multi-device sync without re-uploading!)
   const adoptCloudDoc = useCallback((cloudDoc: PersistedPaperDoc) => {
-    paperDocRef.current = cloudDoc;
-    setPaperDoc(cloudDoc);
-    saveLocalPaperDoc(cloudDoc);
+    const curLocal = paperDocRef.current;
+    // Within the same account reset_epoch, never let scan_count regress downward on sync
+    const sameEpoch =
+      (cloudDoc.reset_epoch || 0) === (curLocal.reset_epoch || 0) &&
+      curLocal.updated_at > 0;
+    const mergedScanCount = sameEpoch
+      ? Math.max(cloudDoc.scan_count || 0, curLocal.scan_count || 0)
+      : Math.max(0, cloudDoc.scan_count || 0);
+
+    const adopted: PersistedPaperDoc = {
+      ...cloudDoc,
+      scan_count: mergedScanCount,
+      account: {
+        ...cloudDoc.account,
+        scan_count: mergedScanCount,
+        total_scans: mergedScanCount,
+      },
+    };
+    paperDocRef.current = adopted;
+    setPaperDoc(adopted);
+    saveLocalPaperDoc(adopted);
     lastSeenAlertIdRef.current = Math.max(
       lastSeenAlertIdRef.current,
-      cloudDoc.alerts[0]?.id ?? 0
+      adopted.alerts[0]?.id ?? 0
     );
-    if (cloudDoc.engine_config) {
-      const mergedCfg = { ...DEFAULT_ENGINE_CONFIG, ...cloudDoc.engine_config };
+    if (adopted.engine_config) {
+      const mergedCfg = { ...DEFAULT_ENGINE_CONFIG, ...adopted.engine_config };
       setConfig(mergedCfg);
       setSymbolStates((prev) =>
         prev.map((st) =>
@@ -365,11 +384,30 @@ export default function App() {
           });
         } else if (
           pushIfLocalNewer &&
+          localDoc.updated_at > 0 &&
           (!pull.cloudDoc || localDoc.updated_at > pull.cloudDoc.updated_at)
         ) {
           const pushRes = await pushPaperStateToCloud(localDoc);
           setCloudSyncStatus(pushRes.status);
+        } else if (!pull.cloudDoc && localDoc.updated_at === 0) {
+          // Truly empty cloud AND fresh browser -> stamp initial doc and seed cloud once
+          const seeded: PersistedPaperDoc = {
+            ...localDoc,
+            updated_at: Date.now(),
+          };
+          paperDocRef.current = seeded;
+          setPaperDoc(seeded);
+          saveLocalPaperDoc(seeded);
+          const pushRes = await pushPaperStateToCloud(seeded);
+          setCloudSyncStatus(pushRes.status);
         } else {
+          // Even when timestamps tie, sync higher cloud scan_count if present
+          if (
+            pull.cloudDoc &&
+            pull.cloudDoc.scan_count > (localDoc.scan_count || 0)
+          ) {
+            adoptCloudDoc(pull.cloudDoc);
+          }
           setCloudSyncStatus({
             kind: 'SYNCED',
             label: '云端已同步',
@@ -379,6 +417,7 @@ export default function App() {
           });
         }
       } finally {
+        initialCloudPullDoneRef.current = true;
         cloudSyncBusyRef.current = false;
       }
     },
@@ -413,15 +452,18 @@ export default function App() {
     []
   );
 
-  // Pure-frontend Auto-Execution Loop (scans every scan_interval_sec, default 10s)
+  // Pure-frontend Auto-Execution Loop (scans every scan_interval_sec, default 10s).
+  // Waits until startup cloud pull completes so a fresh browser never overwrites Supabase scan_count with 0!
   const executePaperTick = useCallback(
-    (statesToScan?: SymbolLiveState[]) => {
+    (statesToScan?: SymbolLiveState[], forceSyncScanCount = false) => {
+      if (!initialCloudPullDoneRef.current && !forceSyncScanCount) return;
       const list = statesToScan ?? symbolStatesRef.current;
       if (list.length === 0) return;
       const feeds = buildFeedsFromSymbols(list);
       const res = runLocalPaperScanCycle(paperDocRef.current, feeds, configRef.current);
-      // Upload immediately (1s debounced) whenever any open/partial/close/risk mutation occurs!
-      commitPaperDoc(res.doc, res.mutated);
+      // Persist updated scan_count & updated_at on every completed scan and sync (1s debounced) to Supabase!
+      res.doc.updated_at = Date.now();
+      commitPaperDoc(res.doc, true);
     },
     [buildFeedsFromSymbols, commitPaperDoc]
   );
@@ -634,7 +676,7 @@ export default function App() {
       if (dataSource === 'BINANCE_LIVE') {
         await syncBinanceLive();
       } else {
-        executePaperTick();
+        executePaperTick(undefined, true);
       }
     } finally {
       setPaperBusy(null);

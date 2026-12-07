@@ -200,8 +200,9 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                 )}
               </div>
               <p className="text-xs text-slate-400 mt-0.5 font-mono-num">
-                {paperState.last_scan_summary} · 累计扫描 {acct.total_scans} 次 · 费率{' '}
-                {(acct.taker_fee_rate * 100).toFixed(2)}% / 滑点{' '}
+                {paperState.last_scan_summary} · 累计扫描{' '}
+                <strong className="text-cyan-300">{acct.scan_count ?? acct.total_scans}</strong> 次
+                (云端持久化) · 费率 {(acct.taker_fee_rate * 100).toFixed(2)}% / 滑点{' '}
                 {(acct.slippage_rate * 100).toFixed(2)}%
               </p>
             </div>

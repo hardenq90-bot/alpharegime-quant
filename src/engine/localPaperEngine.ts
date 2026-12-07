@@ -32,7 +32,9 @@ export interface StoredPaperPosition extends PaperPosition {
 
 export interface PersistedPaperDoc {
   version: number;
-  updated_at: number; // Unix ms
+  updated_at: number; // Unix ms (0 = uninitialized placeholder, never overwrites cloud!)
+  reset_epoch?: number; // Incremented only on explicit user account reset
+  scan_count: number; // Canonical persisted cumulative scan counter (synced to Supabase)
   client_id: string;
   account: PaperAccount;
   positions: StoredPaperPosition[];
@@ -91,9 +93,11 @@ function genId(prefix: string, sym: string): string {
 export function createDefaultPaperDoc(
   initialBalance = 10000,
   engineConfig: EngineConfig = { ...DEFAULT_ENGINE_CONFIG },
-  clientId = 'client-init'
+  clientId = 'client-init',
+  initialUpdatedAt?: number
 ): PersistedPaperDoc {
-  const ts = Date.now();
+  const now = Date.now();
+  const ts = initialUpdatedAt !== undefined ? initialUpdatedAt : now;
   const bal = Math.max(100, Number(initialBalance) || 10000);
   const account: PaperAccount = {
     initial_balance: bal,
@@ -115,11 +119,12 @@ export function createDefaultPaperDoc(
     max_concurrent_positions: 5,
     scan_interval_sec: 10,
     auto_enabled: true,
-    daily_date_utc: utcDateStr(ts),
+    daily_date_utc: utcDateStr(now),
     daily_start_equity: bal,
     daily_loss_locked: false,
     last_scan_at: null,
     total_scans: 0,
+    scan_count: 0,
     webhook_enabled: false,
     webhook_url: '',
     sound_enabled: true,
@@ -129,6 +134,8 @@ export function createDefaultPaperDoc(
   return {
     version: 1,
     updated_at: ts,
+    reset_epoch: now,
+    scan_count: 0,
     client_id: clientId,
     account,
     positions: [],
@@ -136,7 +143,7 @@ export function createDefaultPaperDoc(
     equity_snapshots: [
       {
         id: 1,
-        timestamp: ts,
+        timestamp: now,
         total_equity: bal,
         wallet_balance: bal,
         unrealized_pnl: 0,
@@ -937,8 +944,11 @@ export function runLocalPaperScanCycle(
     }
   }
 
+  const nextScanCount = Math.max(doc.scan_count || 0, doc.account.total_scans || 0, doc.account.scan_count || 0) + 1;
+  doc.scan_count = nextScanCount;
   doc.account.last_scan_at = ts;
-  doc.account.total_scans = (doc.account.total_scans || 0) + 1;
+  doc.account.total_scans = nextScanCount;
+  doc.account.scan_count = nextScanCount;
   recomputeAccountDerived(doc);
   appendEquitySnapshot(doc, mutated, ts);
   doc.last_scan_summary = `扫描 ${regimeMap.size} 标的 | 新开 ${opened} | 1.5R减仓 ${partialClosed} | 平仓 ${closed}`;

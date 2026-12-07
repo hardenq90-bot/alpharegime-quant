@@ -25,6 +25,7 @@ export interface PaperAccount {
   daily_loss_locked: boolean;
   last_scan_at: number | null;
   total_scans: number;
+  scan_count: number;
   webhook_enabled: boolean;
   webhook_url: string;
   sound_enabled: boolean;

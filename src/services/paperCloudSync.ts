@@ -108,14 +108,26 @@ export function normalizePaperDoc(
     parseUpdatedAtMs(obj.updated_at),
     parseUpdatedAtMs(inner.updated_at)
   );
+  // Read scan_count from top-level Supabase column OR nested state JSONB (whichever is highest)
+  const resolvedScanCount = Math.max(
+    0,
+    Number(obj.scan_count) || 0,
+    Number(inner.scan_count) || 0,
+    Number(accRaw.scan_count) || 0,
+    Number(accRaw.total_scans) || 0
+  );
 
   const doc: PersistedPaperDoc = {
     version: Number(inner.version) || 1,
     updated_at: updatedMs > 0 ? updatedMs : Date.now(),
+    reset_epoch: Number(inner.reset_epoch) || 0,
+    scan_count: resolvedScanCount,
     client_id: typeof inner.client_id === 'string' ? inner.client_id : fallbackClientId,
     account: {
       ...base.account,
       ...accRaw,
+      total_scans: resolvedScanCount,
+      scan_count: resolvedScanCount,
       // Enforce safety caps on load
       max_position_margin_pct: Math.min(20, Number(accRaw.max_position_margin_pct ?? 20)),
       max_concurrent_positions: Math.min(5, Math.max(1, Number(accRaw.max_concurrent_positions ?? 5))),
@@ -167,8 +179,9 @@ export function resolveSyncConflict(
   return { winner: 'LOCAL', doc: localDoc };
 }
 
-// Remember detected JSON payload column name on paper_account_state (`state` | `data` | `payload`)
+// Remember detected JSON payload column name & whether top-level `scan_count` column exists
 let detectedJsonColumn: 'state' | 'data' | 'payload' = 'state';
+let hasTopLevelScanCountCol: boolean | null = null;
 
 function classifySupabaseError(err: { code?: string; message?: string } | null): {
   kind: CloudSyncStateKind;
@@ -245,11 +258,12 @@ export async function pullPaperStateFromCloud(clientId: string): Promise<{
       };
     }
 
-    // Detect payload column automatically from returned row keys
+    // Detect payload column and top-level scan_count column automatically from returned row keys
     const rowObj = data as Record<string, unknown>;
     if ('state' in rowObj) detectedJsonColumn = 'state';
     else if ('data' in rowObj) detectedJsonColumn = 'data';
     else if ('payload' in rowObj) detectedJsonColumn = 'payload';
+    hasTopLevelScanCountCol = 'scan_count' in rowObj;
 
     const normalized = normalizePaperDoc(rowObj, clientId, rowObj.updated_at);
     return {
@@ -292,43 +306,92 @@ export async function pushPaperStateToCloud(doc: PersistedPaperDoc): Promise<{
     ...(['state', 'data', 'payload'] as const).filter((c) => c !== detectedJsonColumn),
   ];
 
+  // Ensure scan_count is synchronized across doc & account before saving
+  const canonicalScanCount = Math.max(
+    0,
+    Number(doc.scan_count) || 0,
+    Number(doc.account.scan_count) || 0,
+    Number(doc.account.total_scans) || 0
+  );
+  const syncedDoc: PersistedPaperDoc = {
+    ...doc,
+    scan_count: canonicalScanCount,
+    account: {
+      ...doc.account,
+      scan_count: canonicalScanCount,
+      total_scans: canonicalScanCount,
+    },
+  };
+
   let lastErr: { code?: string; message?: string } | null = null;
 
   for (const col of candidates) {
-    try {
-      const record: Record<string, unknown> = {
-        id: PAPER_STATE_RECORD_ID,
-        [col]: doc,
-        updated_at: new Date(doc.updated_at).toISOString(),
-      };
-      const { error } = await supabase
-        .from(PAPER_STATE_TABLE)
-        .upsert(record, { onConflict: 'id' });
+    // Try writing top-level `scan_count` column if present/unknown; gracefully fallback to JSONB-only if column not added yet
+    const includeTopScanOptions =
+      hasTopLevelScanCountCol === false ? [false] : [true, false];
 
-      if (!error) {
-        detectedJsonColumn = col;
+    for (const includeTopScan of includeTopScanOptions) {
+      try {
+        const record: Record<string, unknown> = {
+          id: PAPER_STATE_RECORD_ID,
+          [col]: syncedDoc,
+          updated_at: new Date(syncedDoc.updated_at || Date.now()).toISOString(),
+        };
+        if (includeTopScan) {
+          record.scan_count = canonicalScanCount;
+        }
+
+        const { error } = await supabase
+          .from(PAPER_STATE_TABLE)
+          .upsert(record, { onConflict: 'id' });
+
+        if (!error) {
+          detectedJsonColumn = col;
+          hasTopLevelScanCountCol = includeTopScan;
+          return {
+            ok: true,
+            status: {
+              kind: 'SYNCED',
+              label: '云端已同步',
+              detail: null,
+              lastSyncedAt: Date.now(),
+              lastDirection: 'PUSH',
+            },
+          };
+        }
+
+        lastErr = error;
+        const msg = error.message ?? '';
+        const isMissingScanCol =
+          includeTopScan &&
+          (error.code === 'PGRST204' || error.code === '42703') &&
+          msg.includes('scan_count');
+        if (isMissingScanCol) {
+          hasTopLevelScanCountCol = false;
+          continue; // Retry immediately without top-level scan_count column
+        }
+
+        const isMissingJsonCol =
+          (error.code === 'PGRST204' || error.code === '42703') && msg.includes(`'${col}'`);
+        if (isMissingJsonCol) {
+          break; // Try next JSON column candidate
+        }
+        // Any other error (e.g., 42501 RLS) -> stop immediately
+        const c = classifySupabaseError(lastErr);
         return {
-          ok: true,
+          ok: false,
           status: {
-            kind: 'SYNCED',
-            label: '云端已同步',
-            detail: null,
-            lastSyncedAt: Date.now(),
-            lastDirection: 'PUSH',
+            kind: c.kind,
+            label: c.label,
+            detail: c.detail,
+            lastSyncedAt: null,
+            lastDirection: 'NONE',
           },
         };
+      } catch (err) {
+        lastErr = { message: err instanceof Error ? err.message : '网络异常' };
+        break;
       }
-
-      lastErr = error;
-      // Retry next candidate column ONLY on missing-column schema mismatch (PGRST204 / 42703)
-      const isMissingCol =
-        error.code === 'PGRST204' ||
-        error.code === '42703' ||
-        (error.message ?? '').includes(`'${col}'`);
-      if (!isMissingCol) break;
-    } catch (err) {
-      lastErr = { message: err instanceof Error ? err.message : '网络异常' };
-      break;
     }
   }
 

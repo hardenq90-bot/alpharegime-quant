@@ -78,16 +78,23 @@ async function main(): Promise<void> {
   }
 
   let doc: PersistedPaperDoc;
+  let prevScanCount = 0;
   if (pullRes.cloudDoc) {
     doc = pullRes.cloudDoc;
+    prevScanCount = Math.max(
+      0,
+      Number(doc.scan_count) || 0,
+      Number(doc.account.scan_count) || 0,
+      Number(doc.account.total_scans) || 0
+    );
     console.log(
       `[Step 1] Loaded cloud account: equity=$${doc.account.total_equity.toFixed(2)}, ` +
         `wallet=$${doc.account.wallet_balance.toFixed(2)}, positions=${doc.positions.length}/${doc.account.max_concurrent_positions}, ` +
-        `auto_enabled=${doc.account.auto_enabled}, updated_at=${new Date(doc.updated_at).toISOString()}`
+        `scan_count=${prevScanCount}, auto_enabled=${doc.account.auto_enabled}, updated_at=${new Date(doc.updated_at).toISOString()}`
     );
   } else {
     doc = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, RUNNER_CLIENT_ID);
-    console.log('[Step 1] Cloud record id="default" not found; initialized fresh $10,000 USDT account.');
+    console.log('[Step 1] Cloud record id="default" not found; initialized fresh $10,000 USDT account (scan_count=0).');
   }
 
   const prevLatestAlertId = doc.alerts[0]?.id ?? 0;
@@ -123,6 +130,10 @@ async function main(): Promise<void> {
   const nowTs = Date.now();
   const cycle = runLocalPaperScanCycle(doc, feeds, engineCfg, nowTs);
   const nextDoc = cycle.doc;
+  const nextScanCount = prevScanCount + 1;
+  nextDoc.scan_count = nextScanCount;
+  nextDoc.account.scan_count = nextScanCount;
+  nextDoc.account.total_scans = nextScanCount;
   nextDoc.client_id = RUNNER_CLIENT_ID;
   nextDoc.updated_at = nowTs;
 
@@ -155,6 +166,7 @@ async function main(): Promise<void> {
       `  Wallet Balance   : $${a.wallet_balance.toFixed(2)}\n` +
       `  Used / Available : $${a.used_margin.toFixed(2)} / $${a.available_balance.toFixed(2)} (diff=$${Math.abs(a.used_margin + a.available_balance - a.wallet_balance).toFixed(6)})\n` +
       `  Open Positions   : ${finalState.positions.length}/${a.max_concurrent_positions}\n` +
+      `  Scan Count       : ${prevScanCount} -> ${nextScanCount} (persisted to Supabase)\n` +
       `  Trades Executed  : opened=${cycle.opened}, partial_1.5R=${cycle.partialClosed}, closed=${cycle.closed}, total_history=${finalState.stats.total_trades}\n` +
       `  Updated At (UTC) : ${new Date(nextDoc.updated_at).toISOString()}`
   );
