@@ -166,9 +166,6 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
   const [riskPctInput, setRiskPctInput] = useState<string>(
     String(acct?.risk_per_trade_pct ?? 1.5)
   );
-  const [maxPosInput, setMaxPosInput] = useState<string>(
-    String(acct?.max_concurrent_positions ?? 5)
-  );
   const [maxDailyLossInput, setMaxDailyLossInput] = useState<string>(
     String(acct?.max_daily_loss_pct ?? 5)
   );
@@ -185,7 +182,6 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
       setInitialInput(String(acct.initial_balance));
       setLeverageInput(String(acct.leverage));
       setRiskPctInput(String(acct.risk_per_trade_pct));
-      setMaxPosInput(String(acct.max_concurrent_positions));
       setMaxDailyLossInput(String(acct.max_daily_loss_pct));
       setWebhookUrlInput(acct.webhook_url || '');
     }
@@ -193,7 +189,6 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
     acct?.initial_balance,
     acct?.leverage,
     acct?.risk_per_trade_pct,
-    acct?.max_concurrent_positions,
     acct?.max_daily_loss_pct,
     acct?.webhook_url,
   ]);
@@ -204,23 +199,21 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
     acct &&
       (Number(leverageInput) !== acct.leverage ||
         Number(riskPctInput) !== acct.risk_per_trade_pct ||
-        Number(maxPosInput) !== acct.max_concurrent_positions ||
         Number(maxDailyLossInput) !== acct.max_daily_loss_pct)
   );
 
   const handleSaveRiskSettings = () => {
     const leverage = Math.max(1, Math.min(25, Math.round(Number(leverageInput) || 5)));
     const risk_per_trade_pct = Math.max(0.2, Math.min(10, Number(riskPctInput) || 1.5));
-    const max_concurrent_positions = Math.max(1, Math.min(5, Math.round(Number(maxPosInput) || 5)));
     const max_daily_loss_pct = Math.max(1, Math.min(30, Number(maxDailyLossInput) || 5));
     onUpdateConfig(
       {
         leverage,
         risk_per_trade_pct,
-        max_concurrent_positions,
+        max_concurrent_positions: 0,
         max_daily_loss_pct,
       },
-      `已保存风控参数：${leverage}× 杠杆 · 单笔风险 ${risk_per_trade_pct}% · 最大持仓 ${max_concurrent_positions} · 单日限额 -${max_daily_loss_pct}%`
+      `已保存风控参数：${leverage}× 杠杆 · 单笔风险 ${risk_per_trade_pct}% · 单日限额 -${max_daily_loss_pct}% · 总持仓数不限`
     );
   };
 
@@ -493,7 +486,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             ${acct.available_balance.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </div>
           <div className="text-[11px] font-mono-num text-slate-400 mt-0.5">
-            已用 <strong className="text-cyan-300">${acct.used_margin.toFixed(2)}</strong> · 本金 ${acct.wallet_balance.toFixed(2)} ({positions.length}/{acct.max_concurrent_positions})
+            已用 <strong className="text-cyan-300">${acct.used_margin.toFixed(2)}</strong> · 本金 ${acct.wallet_balance.toFixed(2)} (持仓 {positions.length} / 不限)
           </div>
         </div>
 
@@ -553,7 +546,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
           <div className="flex items-center gap-2">
             <TrendingUp className="w-4 h-4 text-cyan-400" />
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
-              当前模拟持仓表 ({positions.length} / {acct.max_concurrent_positions} · 逐仓模式)
+              当前模拟持仓表 ({positions.length} / 不限 · 逐仓模式)
             </h3>
           </div>
           <span className="text-[11px] text-slate-400">
@@ -896,16 +889,15 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                   className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
                 />
               </div>
-              <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
-                <div className="text-[10px] text-slate-400">最大同时持仓 (≤5)</div>
-                <input
-                  type="number"
-                  min={1}
-                  max={5}
-                  value={maxPosInput}
-                  onChange={(e) => setMaxPosInput(e.target.value)}
-                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
-                />
+              <div
+                className="bg-[#090d14] border border-slate-800 rounded-lg p-2"
+                title="已取消最大同时持仓数限制：同一标的最多持有 1 个仓位，每次开仓前严格校验可用保证金防透支"
+              >
+                <div className="text-[10px] text-slate-400">最大同时持仓</div>
+                <div className="mt-1 px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 font-mono-num text-emerald-300 font-semibold">
+                  不限
+                </div>
+                <div className="text-[9px] text-slate-500 mt-0.5">单标的≤1仓 · 防透支</div>
               </div>
               <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
                 <div className="text-[10px] text-slate-400">单日最大亏损%</div>

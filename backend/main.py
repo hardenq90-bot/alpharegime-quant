@@ -105,7 +105,7 @@ class AccountConfigUpdate(BaseModel):
     taker_fee_rate: Optional[float] = Field(default=None, ge=0.0, le=0.01)
     slippage_rate: Optional[float] = Field(default=None, ge=0.0, le=0.01)
     max_daily_loss_pct: Optional[float] = Field(default=None, ge=0.5, le=50.0)
-    max_concurrent_positions: Optional[int] = Field(default=None, ge=1, le=5)
+    max_concurrent_positions: Optional[int] = Field(default=None, ge=0)
     scan_interval_sec: Optional[int] = Field(default=None, ge=5, le=60)
     webhook_enabled: Optional[bool] = None
     webhook_url: Optional[str] = None

@@ -200,23 +200,12 @@ class PaperTradingEngine:
         positions = self.db.list_positions()
         ts = timestamp_ms if timestamp_ms is not None else now_ms()
 
-        # Pre-check 1: No duplicate symbol
+        # Pre-check 1: No duplicate symbol (at most 1 open position per symbol)
         if any(p["symbol"] == symbol for p in positions):
             return None, "该币种已有持仓"
 
-        # Pre-check 2: Max concurrent positions (hard block + log)
-        max_pos = int(acct["max_concurrent_positions"])
-        if len(positions) >= max_pos:
-            msg = f"当前同时持仓数已达上限 ({len(positions)}/{max_pos})，已拦截 {symbol} 新开仓请求"
-            self.notifier.emit(
-                event_type="RISK_ENTRY_BLOCKED",
-                severity="WARNING",
-                symbol=symbol,
-                title=f"开仓风控拦截：{symbol} (持仓数上限)",
-                message=msg,
-                schedule_webhook=False,
-            )
-            return None, msg
+        # Pre-check 2: Max concurrent positions limit removed (unlimited total count;
+        # guarded strictly by single-position-per-symbol above + available margin anti-overdraft check below).
 
         # Pre-check 3: Daily max loss guard (High-Vol entry lockdown removed so breakout surges are never blocked)
         summary = self.compute_account_summary()

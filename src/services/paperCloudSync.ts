@@ -212,9 +212,9 @@ export function normalizePaperDoc(
       slippage_rate: resolvedSlippage,
       total_scans: resolvedScanCount,
       scan_count: resolvedScanCount,
-      // Enforce safety caps on load
+      // Enforce safety caps on load (total concurrent positions is unlimited: 0 = 不限)
       max_position_margin_pct: Math.min(20, Number(accRaw.max_position_margin_pct ?? 20)),
-      max_concurrent_positions: Math.min(5, Math.max(1, Number(accRaw.max_concurrent_positions ?? 5))),
+      max_concurrent_positions: 0,
     },
     positions: Array.isArray(inner.positions)
       ? (inner.positions as PersistedPaperDoc['positions']).map((p) => ({

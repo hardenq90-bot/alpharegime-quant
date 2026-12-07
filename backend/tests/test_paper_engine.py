@@ -217,19 +217,21 @@ class TestPaperTradingEngine(unittest.TestCase):
         self.assertGreaterEqual(len(summary["equity_snapshots"]), 2)
         self.assertGreaterEqual(len(summary["alerts"]), 2)
 
-    def test_shared_pool_5_positions_caps_invariant_and_hard_rejections(self) -> None:
-        # Defaults: 10,000 USDT, max_concurrent_positions=5, max_position_margin_pct=20%
+    def test_shared_pool_unlimited_positions_caps_invariant_and_hard_rejections(self) -> None:
+        # Defaults: 10,000 USDT, max_concurrent_positions=0 (unlimited), max_position_margin_pct=20%
         acct = self.db.get_account()
-        self.assertEqual(acct["max_concurrent_positions"], 5)
+        self.assertEqual(acct["max_concurrent_positions"], 0)
         self.assertAlmostEqual(acct["max_position_margin_pct"], 20.0)
+        self.db.update_account(risk_per_trade_pct=0.8)
 
-        # Open 4 normal positions (<=20% cap each) + 1 extreme sentiment position (<=10% cap)
+        # Open 6 distinct symbols (proves <=5 cap is removed while <=20%/<=10% margin caps hold)
         orders = [
-            ("BTCUSDT", "LONG", 46000.0, 45540.0, "BREAKOUT_MOMENTUM", "TRENDING", 1.0),
-            ("ETHUSDT", "SHORT", 1420.0, 1435.0, "BOLLINGER_RSI_MEAN_REVERSION", "RANGING", 1.0),
-            ("SOLUSDT", "LONG", 60.0, 59.4, "BREAKOUT_MOMENTUM", "TRENDING", 1.0),
-            ("BNBUSDT", "SHORT", 450.0, 455.0, "BOLLINGER_RSI_MEAN_REVERSION", "RANGING", 1.0),
-            ("DOGEUSDT", "SHORT", 0.048, 0.0485, "EXTREME_FUNDING_REVERSAL", "EXTREME_SENTIMENT", 0.5),
+            ("BTCUSDT", "LONG", 46000.0, 45300.0, "BREAKOUT_MOMENTUM", "TRENDING", 1.0),
+            ("ETHUSDT", "SHORT", 1420.0, 1445.0, "BOLLINGER_RSI_MEAN_REVERSION", "RANGING", 1.0),
+            ("SOLUSDT", "LONG", 60.0, 58.8, "BREAKOUT_MOMENTUM", "TRENDING", 1.0),
+            ("BNBUSDT", "SHORT", 450.0, 458.0, "BOLLINGER_RSI_MEAN_REVERSION", "RANGING", 1.0),
+            ("DOGEUSDT", "SHORT", 0.048, 0.049, "EXTREME_FUNDING_REVERSAL", "EXTREME_SENTIMENT", 0.5),
+            ("XRPUSDT", "LONG", 0.77, 0.75, "BREAKOUT_MOMENTUM", "TRENDING", 1.0),
         ]
 
         total_entry_fees = 0.0
@@ -255,7 +257,7 @@ class TestPaperTradingEngine(unittest.TestCase):
                 self.assertLessEqual(float(pos["isolated_margin"]), 2000.0 + 1e-6)
 
         summary = self.engine.compute_account_summary()
-        self.assertEqual(len(summary["positions"]), 5)
+        self.assertEqual(len(summary["positions"]), 6)
         sum_used_margin = sum(float(p["isolated_margin"]) for p in summary["positions"])
         avail = float(summary["account"]["available_balance"])
         wallet = float(summary["account"]["wallet_balance"])
@@ -271,26 +273,24 @@ class TestPaperTradingEngine(unittest.TestCase):
             self.assertAlmostEqual(p["remaining_ratio_pct"], 100.0, places=4)
             self.assertGreater(p["margin_share_pct"], 0.0)
 
-        # Hard Rejection 1: 6th concurrent position must be REJECTED and logged
-        pos6, err6 = self.engine.open_position(
-            symbol="XRPUSDT",
+        # Hard Rejection 1: Duplicate same symbol MUST still be REJECTED
+        pos_dup, err_dup = self.engine.open_position(
+            symbol="BTCUSDT",
             side="LONG",
-            raw_price=0.77,
-            stop_loss=0.75,
+            raw_price=46200.0,
+            stop_loss=45500.0,
             take_profit=None,
             origin_strategy="BREAKOUT_MOMENTUM",
             entry_regime="TRENDING",
         )
-        self.assertIsNone(pos6)
-        self.assertIn("5/5", err6 or "")
-        blocked_alerts = [a for a in self.db.list_alerts(20) if a["event_type"] == "RISK_ENTRY_BLOCKED"]
-        self.assertGreaterEqual(len(blocked_alerts), 1)
+        self.assertIsNone(pos_dup)
+        self.assertIn("已有持仓", err_dup or "")
 
         # Hard Rejection 2: Test insufficient available margin (overdraft strictly prevented!)
         self.db.reset_account(10000.0)
-        # Configure 5 max positions, 20% cap -> 4 positions at 20% = $8,000, leaving ~$1,980 available.
+        # Configure unlimited positions, 20% cap -> 4 positions at 20% = $8,000, leaving ~$1,980 available.
         # Opening a 5th position requiring $2,000 + fee ($2,005) > ~$1,980 MUST be hard-rejected!
-        self.db.update_account(max_concurrent_positions=5, max_position_margin_pct=20.0, risk_per_trade_pct=5.0)
+        self.db.update_account(max_concurrent_positions=0, max_position_margin_pct=20.0, risk_per_trade_pct=5.0)
         for sym, px, sl in [("BTCUSDT", 46000.0, 45540.0), ("ETHUSDT", 1420.0, 1405.0), ("SOLUSDT", 60.0, 59.4), ("BNBUSDT", 450.0, 445.5)]:
             p, e = self.engine.open_position(sym, "LONG", px, sl, None, "BREAKOUT_MOMENTUM", "TRENDING", 1.0)
             self.assertIsNone(e)

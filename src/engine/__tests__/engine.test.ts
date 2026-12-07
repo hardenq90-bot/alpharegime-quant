@@ -635,8 +635,11 @@ test('CSV/JSON Custom Importer & Exporter + Grid Optimizer', () => {
   assert.ok(csvOut.startsWith('trade_id,symbol,side,strategy,'));
 });
 
-test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, 5/5 block, 1.5R partial & exact conservation', () => {
+test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, unlimited total positions (1-per-symbol + anti-overdraft), 1.5R partial & exact conservation', () => {
   let doc = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, 'test-client');
+  assert.equal(doc.account.max_concurrent_positions, 0, 'Default max_concurrent_positions must be 0 (unlimited)');
+  // Use slightly smaller risk_per_trade_pct so 6+ symbols fit cleanly inside 10,000 USDT margin pool
+  doc.account.risk_per_trade_pct = 0.8;
 
   const specs: Array<[string, 'LONG' | 'SHORT', number, number, string, 'TRENDING' | 'RANGING' | 'EXTREME_SENTIMENT', number]> = [
     ['BTCUSDT', 'LONG', 46000, 45300, 'BREAKOUT_MOMENTUM', 'TRENDING', 1.0],
@@ -644,6 +647,9 @@ test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, 5/5 bloc
     ['SOLUSDT', 'LONG', 60, 58.8, 'BREAKOUT_MOMENTUM', 'TRENDING', 1.0],
     ['BNBUSDT', 'SHORT', 450, 458, 'BOLLINGER_RSI_MEAN_REVERSION', 'RANGING', 1.0],
     ['DOGEUSDT', 'SHORT', 0.048, 0.049, 'EXTREME_FUNDING_REVERSAL', 'EXTREME_SENTIMENT', 0.5],
+    // 6th & 7th distinct symbols MUST open freely now that the <=5 total cap is removed!
+    ['XRPUSDT', 'LONG', 0.77, 0.75, 'BREAKOUT_MOMENTUM', 'TRENDING', 1.0],
+    ['AVAXUSDT', 'LONG', 30, 29.1, 'BREAKOUT_MOMENTUM', 'TRENDING', 1.0],
   ];
 
   for (const [symbol, side, rawPrice, stopLoss, originStrategy, entryRegime, sizeMultiplier] of specs) {
@@ -666,20 +672,20 @@ test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, 5/5 bloc
     }
     doc = res.doc;
   }
+  assert.equal(doc.positions.length, 7, 'Should hold 7 concurrent positions across distinct symbols with no <=5 cap');
 
-  // 6th position must be hard blocked at 5/5
-  const blocked = openPaperPosition(doc, {
-    symbol: 'XRPUSDT',
+  // Guardrail 1: Duplicate same symbol MUST still be strictly blocked (max 1 open position per symbol)
+  const dupBlocked = openPaperPosition(doc, {
+    symbol: 'BTCUSDT',
     side: 'LONG',
-    rawPrice: 0.77,
-    stopLoss: 0.75,
+    rawPrice: 46200,
+    stopLoss: 45500,
     takeProfit: null,
     originStrategy: 'BREAKOUT_MOMENTUM',
     entryRegime: 'TRENDING',
   });
-  assert.equal(blocked.position, null);
-  assert.ok((blocked.error ?? '').includes('5/5'));
-  doc = blocked.doc;
+  assert.equal(dupBlocked.position, null);
+  assert.ok((dupBlocked.error ?? '').includes('已有持仓'), 'Duplicate same symbol must be blocked');
 
   // 40% partial close on BTCUSDT -> remaining 60% + exact conservation
   const btcPos = doc.positions.find((p) => p.symbol === 'BTCUSDT')!;
@@ -700,6 +706,47 @@ test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, 5/5 bloc
   const sumMargin = state.positions.reduce((s, p) => s + p.isolated_margin, 0);
   const diff = Math.abs(sumMargin + state.account.available_balance - state.account.wallet_balance);
   assert.ok(diff < 1e-6, `Exact margin conservation violated: diff=${diff}`);
+
+  // Guardrail 2: Strict available-margin anti-overdraft check MUST reject when margin is exhausted
+  let tightDoc = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, 'overdraft-test');
+  tightDoc.account.risk_per_trade_pct = 5.0; // Hits 20% single-position margin cap (~$2,000 each)
+  for (const [sym, px, sl] of [
+    ['BTCUSDT', 46000, 45540],
+    ['ETHUSDT', 1420, 1405],
+    ['SOLUSDT', 60, 59.4],
+    ['BNBUSDT', 450, 445.5],
+  ] as const) {
+    const r = openPaperPosition(tightDoc, {
+      symbol: sym,
+      side: 'LONG',
+      rawPrice: px,
+      stopLoss: sl,
+      takeProfit: null,
+      originStrategy: 'BREAKOUT_MOMENTUM',
+      entryRegime: 'TRENDING',
+    });
+    assert.equal(r.error, null);
+    tightDoc = r.doc;
+  }
+  const overdraftBlocked = openPaperPosition(tightDoc, {
+    symbol: 'AVAXUSDT',
+    side: 'LONG',
+    rawPrice: 30,
+    stopLoss: 29.7,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+  });
+  assert.equal(overdraftBlocked.position, null, 'Insufficient available margin must block entry');
+  assert.ok((overdraftBlocked.error ?? '').includes('可用保证金不足'));
+  const tightState = buildPaperStateResponse(overdraftBlocked.doc);
+  assert.ok(tightState.account.available_balance >= 0, 'Available balance must never go negative');
+  const tightDiff = Math.abs(
+    tightState.positions.reduce((s, p) => s + p.isolated_margin, 0) +
+      tightState.account.available_balance -
+      tightState.account.wallet_balance
+  );
+  assert.ok(tightDiff < 1e-6);
 });
 
 test('Supabase Sync Protection: Rule 1 Hydration Lock, Rule 2 Anti-Overwrite Guard, Rule 3 Confirmed Reset', async () => {

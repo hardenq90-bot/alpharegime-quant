@@ -62,7 +62,6 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
         availableMargin: a.available_balance,
         unrealizedPnl: a.unrealized_pnl,
         openCount: paperState.positions.length,
-        maxPositions: a.max_concurrent_positions,
         leverage: a.leverage,
         dailyLossLocked: a.daily_loss_locked,
       };
@@ -98,7 +97,6 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
       availableMargin: avail,
       unrealizedPnl: unreal,
       openCount: openCnt,
-      maxPositions: 5,
       leverage: lev,
       dailyLossLocked: false,
     };
@@ -232,13 +230,10 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
           <div className="flex items-center gap-1.5 whitespace-nowrap">
             <span className="text-slate-400 font-sans">当前持仓数</span>
             <span
-              className={`px-2 py-0.5 rounded font-bold border ${
-                poolSummary.openCount >= poolSummary.maxPositions
-                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                  : 'bg-slate-800 text-slate-100 border-slate-700'
-              }`}
+              className="px-2 py-0.5 rounded font-bold border bg-slate-800 text-slate-100 border-slate-700"
+              title="不限总持仓数量（同标的最多 1 仓，受可用保证金严格防透支约束）"
             >
-              {poolSummary.openCount} / {poolSummary.maxPositions}
+              {poolSummary.openCount} / 不限
             </span>
           </div>
         </div>
@@ -354,7 +349,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
             </span>
             {poolSummary.openCount > 0 && (
               <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                共享资金池持仓: {poolSummary.openCount}/{poolSummary.maxPositions}
+                共享资金池持仓: {poolSummary.openCount} / 不限
               </span>
             )}
           </div>
@@ -709,10 +704,6 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                         <span className="inline-flex items-center gap-1 text-[11px] text-rose-400/90 font-medium whitespace-nowrap">
                           <Lock className="w-3 h-3" />
                           已锁定禁开单
-                        </span>
-                      ) : poolSummary.openCount >= poolSummary.maxPositions ? (
-                        <span className="text-[11px] text-amber-400/80 whitespace-nowrap">
-                          已达持仓上限 ({poolSummary.openCount}/{poolSummary.maxPositions})
                         </span>
                       ) : (
                         <span className="text-[11px] text-slate-500 whitespace-nowrap">

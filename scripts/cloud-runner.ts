@@ -8,8 +8,8 @@
  * 2. Fetch live USDT-M perpetual 15m klines, funding rates & OI from Binance Futures
  *    (with automatic OKX Perpetual failover if the cloud runner IP hits Binance HTTP 451).
  * 3. Run the pure Volume Breakout Momentum (15m default) strategy 24/7 with Isolated-Margin
- *    Risk Engine (<=20% margin cap, <=5 positions, 1.5R 40% partial close + BE, 2.0xATR trailing,
- *    daily -5% loss lock, liquidation guard; High-Vol lock/1.0xATR tighten & Bollinger/Extreme disabled).
+ *    Risk Engine (<=20% margin cap, unlimited total positions with 1-per-symbol & strict anti-overdraft guard,
+ *    1.5R 40% partial close + BE, 2.0xATR trailing, daily -5% loss lock, liquidation guard; High-Vol lock/1.0xATR tighten & Bollinger/Extreme disabled).
  * 4. Optional async Webhook notification push for any newly opened/reduced/closed/blocked events.
  * 5. Guarded write back to Supabase (with pre-write Anti-Overwrite Guard + mid-run reset/settings reconciliation).
  */
@@ -120,7 +120,7 @@ async function main(): Promise<void> {
     const prevScanCount = getCanonicalScanCount(doc);
     console.log(
       `[Step 1] Loaded cloud account: equity=$${doc.account.total_equity.toFixed(2)}, ` +
-        `wallet=$${doc.account.wallet_balance.toFixed(2)}, positions=${doc.positions.length}/${doc.account.max_concurrent_positions}, ` +
+        `wallet=$${doc.account.wallet_balance.toFixed(2)}, positions=${doc.positions.length} / 不限, ` +
         `scan_count=${prevScanCount}, auto_enabled=${doc.account.auto_enabled}, updated_at=${new Date(doc.updated_at).toISOString()}`
     );
   } else {
@@ -228,7 +228,7 @@ async function main(): Promise<void> {
       `  Total Equity     : $${a.total_equity.toFixed(2)} (${a.total_return_pct >= 0 ? '+' : ''}${a.total_return_pct.toFixed(2)}%)\n` +
       `  Wallet Balance   : $${a.wallet_balance.toFixed(2)}\n` +
       `  Used / Available : $${a.used_margin.toFixed(2)} / $${a.available_balance.toFixed(2)} (diff=$${Math.abs(a.used_margin + a.available_balance - a.wallet_balance).toFixed(6)})\n` +
-      `  Open Positions   : ${finalState.positions.length}/${a.max_concurrent_positions}\n` +
+      `  Open Positions   : ${finalState.positions.length} / 不限 (同标的最多1仓 · 严格可用保证金防透支)\n` +
       `  Scan Count       : ${run.prevScanCount} -> ${run.nextScanCount} (persisted to Supabase)\n` +
       `  Trades Executed  : opened=${run.cycle.opened}, partial_1.5R=${run.cycle.partialClosed}, closed=${run.cycle.closed}, total_history=${finalState.stats.total_trades}\n` +
       `  Cooldown Blocks  : cooldown_blocked=${run.cycle.cooldownBlocked}\n` +

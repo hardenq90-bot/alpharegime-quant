@@ -127,7 +127,7 @@ export function createDefaultPaperDoc(
     slippage_rate: engineConfig.slippageRate ?? BINANCE_MARKET_SLIPPAGE_RATE, // 0.0300% market order slippage (Maker = 0)
     maintenance_margin_rate: 0.005,
     max_daily_loss_pct: 5.0,
-    max_concurrent_positions: 5,
+    max_concurrent_positions: 0, // 0 = 不限总持仓数量（仅受同标的最多1仓与可用保证金防透支约束）
     scan_interval_sec: 10,
     auto_enabled: true,
     daily_date_utc: utcDateStr(now),
@@ -393,29 +393,14 @@ export function openPaperPosition(
   const ts = params.timestampMs ?? Date.now();
   const sizeMultiplier = params.sizeMultiplier ?? 1.0;
 
-  // 1. No duplicate symbol
+  // 1. No duplicate symbol (hard guardrail: at most 1 open position per symbol)
   if (doc.positions.some((p) => p.symbol === params.symbol)) {
     return { doc, position: null, error: '该币种已有持仓' };
   }
 
-  // 2. Hard max concurrent positions limit (default <= 5)
+  // 2. Total concurrent positions limit removed (unlimited total count; guarded strictly by
+  //    single-position-per-symbol above + available margin anti-overdraft check below).
   const stratLabel = formatPaperStrategyLabel(params.originStrategy);
-  const maxPos = Math.min(5, Math.max(1, doc.account.max_concurrent_positions));
-  if (doc.positions.length >= maxPos) {
-    const msg = `触发策略: ${stratLabel} | 当前同时持仓数已达上限 (${doc.positions.length}/${maxPos})，已拦截 ${params.symbol} 新开仓请求`;
-    pushAlert(
-      doc,
-      'RISK_ENTRY_BLOCKED',
-      'WARNING',
-      params.symbol,
-      `开仓风控拦截：${params.symbol} (持仓数上限)`,
-      msg,
-      ts,
-      params.originStrategy
-    );
-    doc.updated_at = ts;
-    return { doc, position: null, error: msg };
-  }
 
   // 3. Daily max loss guard (High-Vol entry lockdown removed so breakout acceleration is never blocked)
   const acct = recomputeAccountDerived(doc);
