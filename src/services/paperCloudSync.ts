@@ -223,6 +223,7 @@ export function normalizePaperDoc(
           lowest_price: Number(p.lowest_price ?? Math.min(p.entry_price, p.mark_price)),
           entry_fee_remaining: Number(p.entry_fee_remaining ?? 0),
           entry_slippage_remaining: Number(p.entry_slippage_remaining ?? 0),
+          partial_tp_at: p.partial_tp_at != null ? Number(p.partial_tp_at) : null,
         }))
       : [],
     trades: Array.isArray(inner.trades) ? (inner.trades as PersistedPaperDoc['trades']) : [],

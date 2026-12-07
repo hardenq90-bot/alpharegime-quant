@@ -249,6 +249,9 @@ export default function App() {
   paperDocRef.current = paperDoc;
   const symbolStatesRef = useRef<SymbolLiveState[]>(symbolStates);
   symbolStatesRef.current = symbolStates;
+  const dataSourceRef = useRef<DataSourceMode>(dataSource);
+  dataSourceRef.current = dataSource;
+  const candles5mBySymbolRef = useRef<Record<string, Candle[]>>({});
   const cloudPullBusyRef = useRef<boolean>(false);
   const cloudWriteBusyRef = useRef<boolean>(false);
 
@@ -500,15 +503,27 @@ export default function App() {
     [adoptCloudDoc, notifyNewAlerts, pushUiToast]
   );
 
-  // Helper: convert current scanner SymbolLiveState[] into MarketFeedInput[]
+  // Helper: convert current scanner SymbolLiveState[] into MarketFeedInput[] (including latest 5m K-lines for wick TP/SL matching)
   const buildFeedsFromSymbols = useCallback(
     (states: SymbolLiveState[]): MarketFeedInput[] =>
-      states.map((st) => ({
-        symbol: st.profile.symbol,
-        markPrice: st.candles15m[st.candles15m.length - 1]?.close ?? st.profile.basePrice,
-        candles15m: st.candles15m,
-        activeRegime: st.activeRegime,
-      })),
+      states.map((st) => {
+        const candles5m =
+          dataSourceRef.current === 'BINANCE_LIVE'
+            ? candles5mBySymbolRef.current[st.profile.symbol]
+            : undefined;
+        const latest5mClose =
+          candles5m && candles5m.length > 0 ? candles5m[candles5m.length - 1].close : undefined;
+        return {
+          symbol: st.profile.symbol,
+          markPrice:
+            latest5mClose ??
+            st.candles15m[st.candles15m.length - 1]?.close ??
+            st.profile.basePrice,
+          candles15m: st.candles15m,
+          candles5m,
+          activeRegime: st.activeRegime,
+        };
+      }),
     []
   );
 
@@ -525,6 +540,12 @@ export default function App() {
       const bundle = await fetchBinancePerpBundle(SYMBOL_POOL, LIVE_HISTORY_BARS_15M);
       if (bundle.syncedCount === 0) {
         throw new Error('无法获取任何 Binance 永续标的');
+      }
+      if (bundle.candles5mBySymbol) {
+        candles5mBySymbolRef.current = {
+          ...candles5mBySymbolRef.current,
+          ...bundle.candles5mBySymbol,
+        };
       }
       const curCfg = configRef.current;
       const nextStates = SYMBOL_POOL.map((profile) => {

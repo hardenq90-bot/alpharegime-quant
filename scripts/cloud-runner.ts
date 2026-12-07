@@ -147,15 +147,24 @@ async function main(): Promise<void> {
   );
 
   const feeds: MarketFeedInput[] = [];
+  let synced5mCount = 0;
   for (const profile of SYMBOL_POOL) {
     const candles15m = marketBundle.candlesBySymbol[profile.symbol];
     if (!candles15m || candles15m.length < 60) continue;
+    const candles5m = marketBundle.candles5mBySymbol?.[profile.symbol];
+    if (candles5m && candles5m.length > 0) synced5mCount++;
+    const latest5mClose =
+      candles5m && candles5m.length > 0 ? candles5m[candles5m.length - 1].close : undefined;
     feeds.push({
       symbol: profile.symbol,
-      markPrice: candles15m[candles15m.length - 1].close,
+      markPrice: latest5mClose ?? candles15m[candles15m.length - 1].close,
       candles15m,
+      candles5m,
     });
   }
+  console.log(
+    `[Step 2b] 5m K-line wick matching feed ready: ${synced5mCount}/${feeds.length} symbols (同5m K线双触保守优先止损)`
+  );
 
   // Step 3: Execute one complete Regime Detection + Risk Check + Position Monitoring + Auto Entry cycle
   let run = executeCloudScanOnDoc(doc, feeds, marketBundle.exchangeSource);
@@ -212,7 +221,8 @@ async function main(): Promise<void> {
   console.log(
     `[Step 3-5] Synced to Supabase successfully in ${elapsedMs}ms!\n` +
       `  Strategy Mode    : 纯放量突破动量（${activeCfg.signalTimeframe || '15m'} · 1.5R平40%保本 + 2.0×ATR追踪）\n` +
-      `  Fee / Slippage   : Maker ${((a.maker_fee_rate ?? 0.0002) * 100).toFixed(2)}% (1.5R限价0滑点) / Taker ${(a.taker_fee_rate * 100).toFixed(2)}% (市价滑点 ${(a.slippage_rate * 100).toFixed(2)}%)\n` +
+      `  Fee / Slippage   : Maker ${((a.maker_fee_rate ?? 0.0002) * 100).toFixed(2)}% (止盈/1.5R限价0滑点) / Taker ${(a.taker_fee_rate * 100).toFixed(2)}% (市价/止损滑点 ${(a.slippage_rate * 100).toFixed(2)}%)\n` +
+      `  Wick Matching    : 5m K线高低点插针撮合=ON (${synced5mCount}/${feeds.length} 标的) · 同K线双触优先止损\n` +
       `  Guard Profile    : 高危锁仓=OFF, 高危1.0×ATR收紧=OFF, 布林带回归=OFF, 极端反转=OFF, 止损冷却=${activeCfg.stopLossCooldownBars ?? 3}bars\n` +
       `  Summary          : ${finalDoc.last_scan_summary}\n` +
       `  Total Equity     : $${a.total_equity.toFixed(2)} (${a.total_return_pct >= 0 ? '+' : ''}${a.total_return_pct.toFixed(2)}%)\n` +

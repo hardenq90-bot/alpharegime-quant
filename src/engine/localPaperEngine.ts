@@ -34,6 +34,8 @@ export interface StoredPaperPosition extends PaperPosition {
   lowest_price: number;
   entry_fee_remaining: number;
   entry_slippage_remaining: number;
+  /** Bar open timestamp (or execution ts) when 1.5R partial TP fired; guards against re-checking the same 5m bar against the newly moved breakeven stop */
+  partial_tp_at?: number | null;
 }
 
 export interface PersistedPaperDoc {
@@ -531,6 +533,7 @@ export function openPaperPosition(
     take_profit: params.takeProfit,
     partial_tp_done: false,
     partial_tp_price: null,
+    partial_tp_at: null,
     trailing_atr_mult: null,
     tightened_by_high_vol: false,
     regime_switch_protected_count: 0,
@@ -710,7 +713,74 @@ export interface MarketFeedInput {
   symbol: string;
   markPrice: number;
   candles15m: Candle[];
+  /** Latest 5-minute K-lines (ascending by timestamp) for intra-scan wick TP/SL matching */
+  candles5m?: Candle[];
   activeRegime?: RegimeSnapshot;
+}
+
+const FIVE_MIN_MS = 5 * 60 * 1000;
+
+interface MonitoringBar {
+  timestamp: number;
+  high: number;
+  low: number;
+  used5m: boolean;
+}
+
+/**
+ * Resolves the chronological candle high/low range(s) to evaluate for TP/SL/Liq monitoring:
+ * - Uses post-entry 5m K-lines overlapping `(prevScanAt, nowTs]` so intra-5m wicks ("插针") are never missed.
+ * - Guards strictly `c.timestamp > max(opened_at, partial_tp_at)` so pre-entry breakout wicks or pre-breakeven lows
+ *   can never falsely trigger SL/TP on the entry/partial-TP bar itself.
+ * - Falls back cleanly to eligible 15m bar (for 24H replay) or scalar `markPrice` when no post-entry bar exists yet.
+ */
+function resolveMonitoringBars(
+  pos: StoredPaperPosition,
+  feed: MarketFeedInput,
+  prevScanAt: number | null,
+  nowTs: number
+): MonitoringBar[] {
+  const markPrice = feed.markPrice;
+  const minValidBarOpenMs = Math.max(pos.opened_at, pos.partial_tp_at ?? 0);
+  const candles5m = feed.candles5m;
+
+  if (Array.isArray(candles5m) && candles5m.length > 0) {
+    const postEntryBars = candles5m.filter((c) => c.timestamp > minValidBarOpenMs);
+    if (postEntryBars.length > 0) {
+      let selected: Candle[];
+      if (prevScanAt && prevScanAt > 0) {
+        const sincePrev = postEntryBars.filter((c) => c.timestamp + FIVE_MIN_MS > prevScanAt);
+        selected = sincePrev.length > 0 ? sincePrev.slice(-3) : [postEntryBars[postEntryBars.length - 1]];
+      } else {
+        selected = [postEntryBars[postEntryBars.length - 1]];
+      }
+
+      return selected.map((c, idx) => {
+        const isLast = idx === selected.length - 1;
+        return {
+          timestamp: c.timestamp,
+          high: isLast ? Math.max(c.high, markPrice) : c.high,
+          low: isLast ? Math.min(c.low, markPrice) : c.low,
+          used5m: true,
+        };
+      });
+    }
+    return [{ timestamp: nowTs, high: markPrice, low: markPrice, used5m: false }];
+  }
+
+  const latest15m = feed.candles15m[feed.candles15m.length - 1];
+  if (latest15m && latest15m.timestamp > minValidBarOpenMs) {
+    return [
+      {
+        timestamp: latest15m.timestamp,
+        high: Math.max(latest15m.high, markPrice),
+        low: Math.min(latest15m.low, markPrice),
+        used5m: false,
+      },
+    ];
+  }
+
+  return [{ timestamp: nowTs, high: markPrice, low: markPrice, used5m: false }];
 }
 
 /**
@@ -732,6 +802,7 @@ export function runLocalPaperScanCycle(
   cooldownBlocked: number;
 } {
   let doc = cloneDoc(inputDoc);
+  const prevScanAt = inputDoc.account.last_scan_at ?? null;
   const ts = overrideTsMs ?? Date.now();
   let mutated = false;
   let opened = 0;
@@ -789,7 +860,10 @@ export function runLocalPaperScanCycle(
 
   const autoEnabled = doc.account.auto_enabled;
 
-  // Step 1: Monitor existing positions
+  // Step 1: Monitor existing positions using 5m K-line high/low wick matching
+  // - LONG: high >= tp triggers Take-Profit (Maker 0.02%, 0 slip at exact TP); low <= sl triggers Stop-Loss (Taker 0.05% at exact SL)
+  // - SHORT: low <= tp triggers Take-Profit (Maker 0.02%, 0 slip at exact TP); high >= sl triggers Stop-Loss (Taker 0.05% at exact SL)
+  // - Dual-hit on the SAME candle conservatively prioritizes Stop-Loss over Take-Profit
   const openIds = doc.positions.map((p) => p.id);
   for (const posId of openIds) {
     const pos = doc.positions.find((p) => p.id === posId);
@@ -798,18 +872,19 @@ export function runLocalPaperScanCycle(
     if (!feed) continue;
 
     const markPrice = feed.markPrice;
-    const latestBar = feed.candles15m[feed.candles15m.length - 1];
     const regSnap = regimeMap.get(pos.symbol);
     const curRegime = regSnap?.regime ?? (pos.last_observed_regime as MarketRegime);
     const microEntry = microMap.get(pos.symbol);
     const atr15m = microEntry?.cur.atr14 ?? markPrice * 0.005;
 
     pos.mark_price = markPrice;
-    pos.highest_price = Math.max(pos.highest_price, markPrice, latestBar.high);
-    pos.lowest_price = Math.min(pos.lowest_price, markPrice, latestBar.low);
     pos.updated_at = ts;
 
-    if (!autoEnabled) continue;
+    if (!autoEnabled) {
+      pos.highest_price = Math.max(pos.highest_price, markPrice);
+      pos.lowest_price = Math.min(pos.lowest_price, markPrice);
+      continue;
+    }
 
     // Old position protection across regime switch (High-Vol 1.0xATR stop tightening disabled so breakouts can run)
     if (pos.last_observed_regime !== curRegime) {
@@ -818,94 +893,128 @@ export function runLocalPaperScanCycle(
       mutated = true;
     }
 
-    // Check Simulated Liquidation FIRST
-    const liqHit =
-      (pos.side === 'LONG' && markPrice <= pos.liq_price) ||
-      (pos.side === 'SHORT' && markPrice >= pos.liq_price);
-    if (liqHit) {
-      const res = closePaperPosition(doc, {
-        positionId: pos.id,
-        rawExitPrice: pos.liq_price,
-        exitRegime: curRegime,
-        closeReason: '触发预估强平价 (逐仓强平)',
-        closeRatio: 1.0,
-        isLiquidation: true,
-        timestampMs: ts,
-      });
-      doc = res.doc;
-      if (res.trade) {
-        if (cooldownDurationMs > 0) {
-          if (!doc.symbol_cooldown_until) doc.symbol_cooldown_until = {};
-          doc.symbol_cooldown_until[pos.symbol] = ts + cooldownDurationMs;
-        }
-        closed++;
-        mutated = true;
-      }
-      continue;
-    }
+    const monitorBars = resolveMonitoringBars(pos, feed, prevScanAt, ts);
+    for (const bar of monitorBars) {
+      const curPos = doc.positions.find((p) => p.id === posId);
+      if (!curPos) break;
 
-    // Check Stop-Loss / Trailing Stop
-    const slHit =
-      (pos.side === 'LONG' && markPrice <= pos.current_stop_loss) ||
-      (pos.side === 'SHORT' && markPrice >= pos.current_stop_loss);
-    if (slHit) {
-      let reason = '触发初始止损';
-      if (pos.tightened_by_high_vol) {
-        reason = `高危波动收紧止损 (${cfg.highVolTightenAtr}×ATR)`;
-      } else if (pos.partial_tp_done) {
-        reason =
-          Math.abs(pos.current_stop_loss - pos.entry_price) <= pos.entry_price * 0.0008
-            ? '保本止损触发'
-            : `ATR 移动止盈 (${pos.trailing_atr_mult ?? cfg.breakoutTrailingAtr}×ATR)`;
-      }
-      const res = closePaperPosition(doc, {
-        positionId: pos.id,
-        rawExitPrice: markPrice,
-        exitRegime: curRegime,
-        closeReason: reason,
-        closeRatio: 1.0,
-        timestampMs: ts,
-      });
-      doc = res.doc;
-      if (res.trade) {
-        // Record stop-loss cooldown on losing / initial stop-outs (prevents repeated whipsaw entries)
-        if ((!pos.partial_tp_done || res.trade.net_pnl < 0) && cooldownDurationMs > 0) {
-          if (!doc.symbol_cooldown_until) doc.symbol_cooldown_until = {};
-          doc.symbol_cooldown_until[pos.symbol] = ts + cooldownDurationMs;
-        }
-        closed++;
-        mutated = true;
-      }
-      continue;
-    }
+      const barHigh = bar.high;
+      const barLow = bar.low;
 
-    // Check 1.5R Partial Take-Profit (40% close + breakeven + 2.0x ATR trailing)
-    if (pos.origin_strategy === 'BREAKOUT_MOMENTUM' && !pos.partial_tp_done) {
-      const rMult = cfg.breakoutPartialTpR;
-      const closeRatio = cfg.breakoutPartialCloseRatio;
-      const triggerP =
-        pos.side === 'LONG'
-          ? pos.entry_price + rMult * pos.initial_risk_r
-          : pos.entry_price - rMult * pos.initial_risk_r;
-      const reached =
-        (pos.side === 'LONG' && markPrice >= triggerP) ||
-        (pos.side === 'SHORT' && markPrice <= triggerP);
-      if (reached) {
-        // 1.5R partial take-profit (40%): executes as a Maker limit order at triggerP with Maker 0.02% fee & ZERO slippage!
+      // 1. Check Simulated Liquidation FIRST
+      const liqHit =
+        (curPos.side === 'LONG' && barLow <= curPos.liq_price) ||
+        (curPos.side === 'SHORT' && barHigh >= curPos.liq_price);
+      if (liqHit) {
         const res = closePaperPosition(doc, {
-          positionId: pos.id,
-          rawExitPrice: triggerP,
+          positionId: curPos.id,
+          rawExitPrice: curPos.liq_price,
           exitRegime: curRegime,
-          closeReason: `${rMult.toFixed(1)}R 限价减仓 (${Math.round(closeRatio * 100)}% · Maker) + 止损移至保本`,
+          closeReason: '触发预估强平价 (逐仓强平)',
+          closeRatio: 1.0,
+          isLiquidation: true,
+          timestampMs: ts,
+        });
+        doc = res.doc;
+        if (res.trade) {
+          if (cooldownDurationMs > 0) {
+            if (!doc.symbol_cooldown_until) doc.symbol_cooldown_until = {};
+            doc.symbol_cooldown_until[curPos.symbol] = ts + cooldownDurationMs;
+          }
+          closed++;
+          mutated = true;
+        }
+        break;
+      }
+
+      // Pre-evaluate TP hit on the SAME candle so we can detect & annotate conservative dual-hit resolution
+      let partialTpTrigger: number | null = null;
+      let sameBarPartialTpHit = false;
+      if (curPos.origin_strategy === 'BREAKOUT_MOMENTUM' && !curPos.partial_tp_done) {
+        const rMult = cfg.breakoutPartialTpR;
+        partialTpTrigger =
+          curPos.side === 'LONG'
+            ? curPos.entry_price + rMult * curPos.initial_risk_r
+            : curPos.entry_price - rMult * curPos.initial_risk_r;
+        sameBarPartialTpHit =
+          (curPos.side === 'LONG' && barHigh >= partialTpTrigger) ||
+          (curPos.side === 'SHORT' && barLow <= partialTpTrigger);
+      }
+      const sameBarFixedTpHit =
+        curPos.take_profit !== null &&
+        ((curPos.side === 'LONG' && barHigh >= curPos.take_profit) ||
+          (curPos.side === 'SHORT' && barLow <= curPos.take_profit));
+      const sameBarTpHit = sameBarPartialTpHit || sameBarFixedTpHit;
+
+      // 2. Check Stop-Loss / Trailing Stop (ALWAYS prioritized conservatively over TP if same bar hits both!)
+      const slHit =
+        (curPos.side === 'LONG' && barLow <= curPos.current_stop_loss) ||
+        (curPos.side === 'SHORT' && barHigh >= curPos.current_stop_loss);
+      if (slHit) {
+        let reason = '触发初始止损';
+        if (curPos.tightened_by_high_vol) {
+          reason = `高危波动收紧止损 (${cfg.highVolTightenAtr}×ATR)`;
+        } else if (curPos.partial_tp_done) {
+          reason =
+            Math.abs(curPos.current_stop_loss - curPos.entry_price) <= curPos.entry_price * 0.0008
+              ? '保本止损触发'
+              : `ATR 移动止盈 (${curPos.trailing_atr_mult ?? cfg.breakoutTrailingAtr}×ATR)`;
+        }
+        const isWickOnlySl =
+          (curPos.side === 'LONG' && markPrice > curPos.current_stop_loss) ||
+          (curPos.side === 'SHORT' && markPrice < curPos.current_stop_loss);
+        if (sameBarTpHit) {
+          reason += '（同K线同时触及止盈/止损·保守优先止损）';
+        } else if (bar.used5m && isWickOnlySl) {
+          reason += '（5m插针触发·按止损价结算）';
+        }
+        // Settle directly at configured stop-loss price (not bounced markPrice) with Taker 0.05% fee + market slippage
+        const res = closePaperPosition(doc, {
+          positionId: curPos.id,
+          rawExitPrice: curPos.current_stop_loss,
+          exitRegime: curRegime,
+          closeReason: reason,
+          closeRatio: 1.0,
+          orderType: 'TAKER',
+          timestampMs: ts,
+        });
+        doc = res.doc;
+        if (res.trade) {
+          // Record stop-loss cooldown on losing / initial stop-outs (prevents repeated whipsaw entries)
+          if ((!curPos.partial_tp_done || res.trade.net_pnl < 0) && cooldownDurationMs > 0) {
+            if (!doc.symbol_cooldown_until) doc.symbol_cooldown_until = {};
+            doc.symbol_cooldown_until[curPos.symbol] = ts + cooldownDurationMs;
+          }
+          closed++;
+          mutated = true;
+        }
+        break;
+      }
+
+      // 3. Check Take-Profit (1.5R Partial TP 40% OR Fixed TP):
+      //    Settles directly at configured TP price with Maker 0.02% fee & ZERO slippage!
+      if (sameBarPartialTpHit && partialTpTrigger !== null) {
+        const rMult = cfg.breakoutPartialTpR;
+        const closeRatio = cfg.breakoutPartialCloseRatio;
+        const isWickOnlyTp =
+          (curPos.side === 'LONG' && markPrice < partialTpTrigger) ||
+          (curPos.side === 'SHORT' && markPrice > partialTpTrigger);
+        const tpTag = bar.used5m && isWickOnlyTp ? ' · 5m插针触发' : '';
+        const res = closePaperPosition(doc, {
+          positionId: curPos.id,
+          rawExitPrice: partialTpTrigger,
+          exitRegime: curRegime,
+          closeReason: `${rMult.toFixed(1)}R 限价减仓 (${Math.round(closeRatio * 100)}% · Maker${tpTag}) + 止损移至保本`,
           closeRatio,
           orderType: 'MAKER',
           timestampMs: ts,
         });
         doc = res.doc;
-        const updatedPos = doc.positions.find((p) => p.id === pos.id);
+        const updatedPos = doc.positions.find((p) => p.id === curPos.id);
         if (updatedPos) {
           updatedPos.partial_tp_done = true;
-          updatedPos.partial_tp_price = triggerP;
+          updatedPos.partial_tp_price = partialTpTrigger;
+          updatedPos.partial_tp_at = bar.timestamp;
           updatedPos.current_stop_loss =
             updatedPos.side === 'LONG'
               ? Math.max(updatedPos.current_stop_loss, updatedPos.entry_price)
@@ -915,23 +1024,25 @@ export function runLocalPaperScanCycle(
         }
         partialClosed++;
         mutated = true;
-      }
-    } else if (pos.take_profit !== null) {
-      // Fixed Target Take-Profit (Bollinger+RSI / Extreme Reversal)
-      const tpHit =
-        (pos.side === 'LONG' && markPrice >= pos.take_profit) ||
-        (pos.side === 'SHORT' && markPrice <= pos.take_profit);
-      if (tpHit) {
-        const reason =
-          pos.origin_strategy === 'BOLLINGER_RSI_MEAN_REVERSION'
+      } else if (sameBarFixedTpHit && curPos.take_profit !== null) {
+        const baseReason =
+          curPos.origin_strategy === 'BOLLINGER_RSI_MEAN_REVERSION'
             ? `布林带${cfg.rangeTakeProfitMode === 'OPPOSITE_BAND' ? '对侧轨' : '中轨'}固定止盈`
             : '极端费率均线回归止盈';
+        const isWickOnlyFixedTp =
+          (curPos.side === 'LONG' && markPrice < curPos.take_profit) ||
+          (curPos.side === 'SHORT' && markPrice > curPos.take_profit);
+        const reason =
+          bar.used5m && isWickOnlyFixedTp
+            ? `${baseReason}（Maker · 5m插针触发）`
+            : `${baseReason}（Maker）`;
         const res = closePaperPosition(doc, {
-          positionId: pos.id,
-          rawExitPrice: markPrice,
+          positionId: curPos.id,
+          rawExitPrice: curPos.take_profit,
           exitRegime: curRegime,
           closeReason: reason,
           closeRatio: 1.0,
+          orderType: 'MAKER',
           timestampMs: ts,
         });
         doc = res.doc;
@@ -939,25 +1050,29 @@ export function runLocalPaperScanCycle(
           closed++;
           mutated = true;
         }
-        continue;
+        break;
       }
-    }
 
-    // Ratchet trailing stop if active
-    const livePos = doc.positions.find((p) => p.id === pos.id);
-    if (livePos && livePos.trailing_atr_mult !== null && atr15m > 0) {
-      const trailDist = livePos.trailing_atr_mult * atr15m;
-      if (livePos.side === 'LONG') {
-        const cand = livePos.highest_price - trailDist;
-        if (cand > livePos.current_stop_loss) {
-          livePos.current_stop_loss = cand;
-          mutated = true;
-        }
-      } else {
-        const cand = livePos.lowest_price + trailDist;
-        if (cand < livePos.current_stop_loss) {
-          livePos.current_stop_loss = cand;
-          mutated = true;
+      // 4. Update HWM/LWM & Ratchet 2.0xATR Trailing Stop AFTER checking SL on this bar (no same-bar lookahead)
+      const livePos = doc.positions.find((p) => p.id === posId);
+      if (livePos) {
+        livePos.highest_price = Math.max(livePos.highest_price, barHigh);
+        livePos.lowest_price = Math.min(livePos.lowest_price, barLow);
+        if (livePos.trailing_atr_mult !== null && atr15m > 0) {
+          const trailDist = livePos.trailing_atr_mult * atr15m;
+          if (livePos.side === 'LONG') {
+            const cand = livePos.highest_price - trailDist;
+            if (cand > livePos.current_stop_loss) {
+              livePos.current_stop_loss = cand;
+              mutated = true;
+            }
+          } else {
+            const cand = livePos.lowest_price + trailDist;
+            if (cand < livePos.current_stop_loss) {
+              livePos.current_stop_loss = cand;
+              mutated = true;
+            }
+          }
         }
       }
     }

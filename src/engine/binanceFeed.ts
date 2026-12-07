@@ -202,8 +202,38 @@ function attachFundingAndOi(
   });
 }
 
+function parseSimpleBinanceKlines(
+  klines: BinanceKlineTuple[],
+  liveFunding: number,
+  latestOiUsd: number
+): Candle[] {
+  if (!Array.isArray(klines) || klines.length === 0) return [];
+  const byTs = new Map<number, Candle>();
+  for (const k of klines) {
+    const ts = Number(k[0]);
+    const open = parseFloat(k[1]);
+    const high = parseFloat(k[2]);
+    const low = parseFloat(k[3]);
+    const close = parseFloat(k[4]);
+    const volume = parseFloat(k[5]);
+    if (!Number.isFinite(ts) || !isValidOhlc(open, high, low, close)) continue;
+    byTs.set(ts, {
+      timestamp: ts,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+      fundingRate: liveFunding,
+      openInterest: latestOiUsd,
+    });
+  }
+  return [...byTs.values()].sort((a, b) => a.timestamp - b.timestamp);
+}
+
 export interface BinanceLiveBundle {
   candlesBySymbol: Record<string, Candle[]>;
+  candles5mBySymbol?: Record<string, Candle[]>;
   change24hBySymbol: Record<string, number>;
   liveFundingBySymbol: Record<string, number>;
   syncedCount: number;
@@ -232,6 +262,7 @@ export async function fetchBinancePerpBundle(
   for (const item of tickerList) tickerMap.set(item.symbol, item);
 
   const candlesBySymbol: Record<string, Candle[]> = {};
+  const candles5mBySymbol: Record<string, Candle[]> = {};
   const change24hBySymbol: Record<string, number> = {};
   const liveFundingBySymbol: Record<string, number> = {};
   const failedSymbols: string[] = [];
@@ -246,8 +277,11 @@ export async function fetchBinancePerpBundle(
       batch.map(async (profile) => {
         try {
           const sym = profile.symbol;
-          const [klines, fundingHist, oiNow, oiHist] = await Promise.all([
+          const [klines, klines5m, fundingHist, oiNow, oiHist] = await Promise.all([
             fetchPaginated15mKlines(sym, bars15m),
+            fetchJsonWithTimeout<BinanceKlineTuple[]>(
+              `${BINANCE_FAPI_BASE}/fapi/v1/klines?symbol=${sym}&interval=5m&limit=6`
+            ).catch(() => [] as BinanceKlineTuple[]),
             fetchJsonWithTimeout<BinanceFundingHistItem[]>(
               `${BINANCE_FAPI_BASE}/fapi/v1/fundingRate?symbol=${sym}&limit=${fundingLimit}`
             ).catch(() => [] as BinanceFundingHistItem[]),
@@ -280,6 +314,10 @@ export async function fetchBinancePerpBundle(
             oiHist,
             latestOiUsd
           );
+          const parsed5m = parseSimpleBinanceKlines(klines5m, liveFunding, latestOiUsd);
+          if (parsed5m.length > 0) {
+            candles5mBySymbol[sym] = parsed5m;
+          }
           change24hBySymbol[sym] = chg24h;
           liveFundingBySymbol[sym] = liveFunding;
         } catch {
@@ -291,6 +329,7 @@ export async function fetchBinancePerpBundle(
 
   return {
     candlesBySymbol,
+    candles5mBySymbol,
     change24hBySymbol,
     liveFundingBySymbol,
     syncedCount: Object.keys(candlesBySymbol).length,
@@ -316,6 +355,7 @@ export async function fetchOkxPerpBundle(
   bars15m = 360
 ): Promise<BinanceLiveBundle> {
   const candlesBySymbol: Record<string, Candle[]> = {};
+  const candles5mBySymbol: Record<string, Candle[]> = {};
   const change24hBySymbol: Record<string, number> = {};
   const liveFundingBySymbol: Record<string, number> = {};
   const failedSymbols: string[] = [];
@@ -351,7 +391,7 @@ export async function fetchOkxPerpBundle(
             return;
           }
 
-          const [frRes, oiRes, tickRes] = await Promise.all([
+          const [frRes, oiRes, tickRes, klines5mRes] = await Promise.all([
             fetchJsonWithTimeout<{ code: string; data: Array<{ fundingRate: string }> }>(
               `${OKX_API_BASE}/api/v5/public/funding-rate?instId=${instId}`
             ).catch(() => null),
@@ -360,6 +400,9 @@ export async function fetchOkxPerpBundle(
             ).catch(() => null),
             fetchJsonWithTimeout<{ code: string; data: Array<{ last: string; open24h: string }> }>(
               `${OKX_API_BASE}/api/v5/market/ticker?instId=${instId}`
+            ).catch(() => null),
+            fetchJsonWithTimeout<{ code: string; data: string[][] }>(
+              `${OKX_API_BASE}/api/v5/market/candles?instId=${instId}&bar=5m&limit=6`
             ).catch(() => null),
           ]);
 
@@ -391,6 +434,34 @@ export async function fetchOkxPerpBundle(
 
           const sorted = [...byTs.values()].sort((a, b) => a.timestamp - b.timestamp);
           candlesBySymbol[profile.symbol] = sorted;
+
+          if (Array.isArray(klines5mRes?.data) && klines5mRes.data.length > 0) {
+            const byTs5m = new Map<number, Candle>();
+            for (const row of klines5mRes.data) {
+              const ts = Number(row[0]);
+              const open = parseFloat(row[1]);
+              const high = parseFloat(row[2]);
+              const low = parseFloat(row[3]);
+              const close = parseFloat(row[4]);
+              const volume = parseFloat(row[5]);
+              if (!Number.isFinite(ts) || !isValidOhlc(open, high, low, close)) continue;
+              byTs5m.set(ts, {
+                timestamp: ts,
+                open,
+                high,
+                low,
+                close,
+                volume: Number.isFinite(volume) ? volume : 0,
+                fundingRate: liveFunding,
+                openInterest: oiUsd,
+              });
+            }
+            const sorted5m = [...byTs5m.values()].sort((a, b) => a.timestamp - b.timestamp);
+            if (sorted5m.length > 0) {
+              candles5mBySymbol[profile.symbol] = sorted5m;
+            }
+          }
+
           change24hBySymbol[profile.symbol] = chg24h;
           liveFundingBySymbol[profile.symbol] = liveFunding;
         } catch {
@@ -402,6 +473,7 @@ export async function fetchOkxPerpBundle(
 
   return {
     candlesBySymbol,
+    candles5mBySymbol,
     change24hBySymbol,
     liveFundingBySymbol,
     syncedCount: Object.keys(candlesBySymbol).length,

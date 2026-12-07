@@ -1341,3 +1341,430 @@ test('Binance Real Fee Model: Taker 0.05% + 0.03% Slippage on Market Orders & Ma
   assert.equal(migrated.account.taker_fee_rate, 0.0005);
   assert.equal(migrated.account.slippage_rate, 0.0003);
 });
+
+test('5m Candle High/Low Wick Matching: TP (Maker 0.02% at TP), SL (Taker 0.05% at SL), Dual-Hit SL Priority & Pre-Entry Guard', () => {
+  const cfg: EngineConfig = { ...DEFAULT_ENGINE_CONFIG };
+  const baseTs = Date.UTC(2026, 11, 5, 10, 0, 0);
+  const flat15m: Candle[] = [];
+  for (let i = 0; i < 80; i++) {
+    flat15m.push({
+      timestamp: baseTs + i * 15 * 60 * 1000,
+      open: 100,
+      high: 100.4,
+      low: 99.6,
+      close: 100,
+      volume: 500,
+      fundingRate: 0.0001,
+      openInterest: 1e9,
+    });
+  }
+  const latest15mTs = flat15m[flat15m.length - 1].timestamp;
+  const openTs = latest15mTs + 15 * 60 * 1000; // 15m after flat15m
+  const bar5mTs = openTs + 5 * 60 * 1000; // Strictly post-entry 5m bar
+  const bar5mNextTs = bar5mTs + 5 * 60 * 1000;
+  const neutralRegime = evaluateRegimeBar(
+    'BTCUSDT',
+    '1H',
+    makeMacroIndicator({ adx14: 16, ema20: 100, ema50: 100, ema60: 100, close: 100 }),
+    createInitialRegimeState(),
+    cfg
+  );
+
+  // --- 1. SHORT 5m Wick 1.5R TP: 5m low <= tp while markPrice bounced back above tp ---
+  // Also tests catching a wick in the just-closed 5m bar across a 5-minute scan gap!
+  let shortDoc = createDefaultPaperDoc(10000, cfg, 'wick-test', openTs);
+  const shortOpen = openPaperPosition(shortDoc, {
+    symbol: 'BTCUSDT',
+    side: 'SHORT',
+    rawPrice: 100,
+    stopLoss: 102,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: openTs,
+  });
+  assert.ok(shortOpen.position);
+  shortDoc = shortOpen.doc;
+  shortDoc.account.last_scan_at = bar5mTs + 60_000; // Previous scan happened 1m into bar5mTs
+
+  const shortPos = shortOpen.position;
+  const shortTrigger15R = shortPos.entry_price - 1.5 * shortPos.initial_risk_r; // ~96.955
+  const shortEntryFee40 = shortPos.entry_fee_remaining * 0.4;
+  const shortEntrySlip40 = shortPos.entry_slippage_remaining * 0.4;
+
+  // Bar 1 (just closed) spiked down below shortTrigger15R, then Bar 2 (forming) bounced back to 97.8 (above 1.5R TP ~96.955, below 2.0xATR trail ~98.20)!
+  const shortScan = runLocalPaperScanCycle(
+    shortDoc,
+    [
+      {
+        symbol: 'BTCUSDT',
+        markPrice: 97.8, // Rebounded above shortTrigger15R (~96.955)!
+        candles15m: flat15m,
+        candles5m: [
+          {
+            timestamp: bar5mTs,
+            open: 99.0,
+            high: 99.5,
+            low: shortTrigger15R - 0.35, // Wicked through 1.5R TP!
+            close: 97.6,
+            volume: 800,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+          {
+            timestamp: bar5mNextTs,
+            open: 97.6,
+            high: 97.9, // Bounced above 1.5R TP, stays below 2.0xATR trailing stop (~98.20)
+            low: 97.4,
+            close: 97.8,
+            volume: 600,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar5mNextTs + 90_000
+  );
+  assert.equal(shortScan.partialClosed, 1, 'SHORT 5m wick low <= 1.5R TP must trigger 40% partial close even after bounce');
+  assert.equal(shortScan.closed, 0, 'Remaining 60% runner must stay open while below trailing stop');
+  const shortPartialTrade = shortScan.doc.trades[0];
+  assert.ok(shortPartialTrade && shortPartialTrade.is_partial);
+  assert.ok(
+    Math.abs(shortPartialTrade.exit_price - shortTrigger15R) < 1e-9,
+    `SHORT 1.5R wick TP must settle at exact trigger price ${shortTrigger15R}, not bounced 97.8 (got ${shortPartialTrade.exit_price})`
+  );
+  assert.ok(
+    Math.abs(shortPartialTrade.slippage - shortEntrySlip40) < 1e-6,
+    'SHORT 1.5R Maker TP must have ZERO exit slippage'
+  );
+  const expectedShortMakerFee = shortEntryFee40 + shortPartialTrade.qty * shortTrigger15R * 0.0002;
+  assert.ok(
+    Math.abs(shortPartialTrade.fee - expectedShortMakerFee) < 1e-6,
+    'SHORT 1.5R TP must charge exact 0.02% Maker exit fee'
+  );
+  assert.ok(shortPartialTrade.close_reason.includes('5m插针触发'));
+  const runnerPos = shortScan.doc.positions[0];
+  assert.ok(
+    runnerPos.partial_tp_done && runnerPos.current_stop_loss <= shortPos.entry_price + 1e-9,
+    'Remaining 60% SHORT SL must move to breakeven (or tighter trailing)'
+  );
+
+  // Follow-up Bar 3 spikes above the ratcheted 2.0xATR trailing stop then drops back -> locks in remaining 60% at exact trailing SL (Taker 0.05%)!
+  const trailSlPrice = runnerPos.current_stop_loss;
+  const bar5mThirdTs = bar5mNextTs + 5 * 60 * 1000;
+  const shortTrailClose = runLocalPaperScanCycle(
+    shortScan.doc,
+    [
+      {
+        symbol: 'BTCUSDT',
+        markPrice: trailSlPrice - 0.5, // Dropped back below trailing SL by scan time
+        candles15m: flat15m,
+        candles5m: [
+          {
+            timestamp: bar5mThirdTs,
+            open: trailSlPrice - 0.4,
+            high: trailSlPrice + 0.3, // Wicked above 2.0xATR trailing stop!
+            low: trailSlPrice - 0.6,
+            close: trailSlPrice - 0.5,
+            volume: 700,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar5mThirdTs + 90_000
+  );
+  assert.equal(shortTrailClose.closed, 1, 'Trailing stop 5m wick must close remaining 60% runner');
+  const trailTrade = shortTrailClose.doc.trades[0];
+  assert.ok(Math.abs(trailTrade.exit_price - trailSlPrice * (1 + 0.0003)) < 1e-6);
+  assert.ok(trailTrade.close_reason.includes('ATR 移动止盈'));
+
+  // --- 2. LONG 5m Wick 1.5R TP: 5m high >= tp while markPrice pulled back below tp ---
+  let longDoc = createDefaultPaperDoc(10000, cfg, 'wick-long', openTs);
+  const longOpen = openPaperPosition(longDoc, {
+    symbol: 'ETHUSDT',
+    side: 'LONG',
+    rawPrice: 2000,
+    stopLoss: 1960,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: openTs,
+  });
+  assert.ok(longOpen.position);
+  longDoc = longOpen.doc;
+  const longPos = longOpen.position;
+  const longTrigger15R = longPos.entry_price + 1.5 * longPos.initial_risk_r;
+  const longEntryFee40 = longPos.entry_fee_remaining * 0.4;
+  const longEntrySlip40 = longPos.entry_slippage_remaining * 0.4;
+
+  const longScan = runLocalPaperScanCycle(
+    longDoc,
+    [
+      {
+        symbol: 'ETHUSDT',
+        markPrice: 2010, // Pulled back well below longTrigger15R (~2061.5)
+        candles15m: flat15m,
+        candles5m: [
+          {
+            timestamp: bar5mTs,
+            open: 2008,
+            high: longTrigger15R + 8, // Wicked above 1.5R TP!
+            low: 2002, // Stayed safely above SL (1960)
+            close: 2010,
+            volume: 900,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar5mTs + 120_000
+  );
+  assert.equal(longScan.partialClosed, 1, 'LONG 5m wick high >= 1.5R TP must trigger 40% partial close even after pullback');
+  const longPartialTrade = longScan.doc.trades[0];
+  assert.ok(Math.abs(longPartialTrade.exit_price - longTrigger15R) < 1e-9);
+  assert.ok(Math.abs(longPartialTrade.slippage - longEntrySlip40) < 1e-6);
+  const expectedLongMakerFee = longEntryFee40 + longPartialTrade.qty * longTrigger15R * 0.0002;
+  assert.ok(Math.abs(longPartialTrade.fee - expectedLongMakerFee) < 1e-6);
+
+  // --- 3. SHORT 5m Wick SL: 5m high >= sl while markPrice dropped back below sl ---
+  let slDoc = createDefaultPaperDoc(10000, cfg, 'wick-sl', openTs);
+  const slOpen = openPaperPosition(slDoc, {
+    symbol: 'SOLUSDT',
+    side: 'SHORT',
+    rawPrice: 100,
+    stopLoss: 102,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: openTs,
+  });
+  assert.ok(slOpen.position);
+  slDoc = slOpen.doc;
+  const slPos = slOpen.position;
+
+  const slScan = runLocalPaperScanCycle(
+    slDoc,
+    [
+      {
+        symbol: 'SOLUSDT',
+        markPrice: 100.3, // Dropped back safely below SL (102) by scan time!
+        candles15m: flat15m,
+        candles5m: [
+          {
+            timestamp: bar5mTs,
+            open: 100.5,
+            high: 102.45, // Wicked above SL (102)!
+            low: 99.8,
+            close: 100.3,
+            volume: 950,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar5mTs + 120_000
+  );
+  assert.equal(slScan.closed, 1, 'SHORT 5m wick high >= SL must trigger Stop-Loss even after pullback');
+  assert.equal(slScan.doc.positions.length, 0);
+  const slTrade = slScan.doc.trades[0];
+  const expectedSlFill = 102 * (1 + 0.0003); // Settled at configured SL (102) + 0.03% Taker market slippage, NOT markPrice 100.3!
+  assert.ok(
+    Math.abs(slTrade.exit_price - expectedSlFill) < 1e-6,
+    `SL must settle from configured SL 102 (fill=${expectedSlFill}), got ${slTrade.exit_price}`
+  );
+  const expectedSlTakerFee = slPos.entry_fee_remaining + slPos.remaining_qty * expectedSlFill * 0.0005;
+  assert.ok(
+    Math.abs(slTrade.fee - expectedSlTakerFee) < 1e-6,
+    'SL must charge exact 0.05% Taker fee'
+  );
+  assert.ok(slTrade.close_reason.includes('5m插针触发'));
+
+  // --- 4. Conservative Same-Candle Dual-Hit Priority: BOTH TP & SL touched on SAME 5m bar -> SL ALWAYS wins! ---
+  let dualDoc = createDefaultPaperDoc(10000, cfg, 'wick-dual', openTs);
+  const dualShortOpen = openPaperPosition(dualDoc, {
+    symbol: 'BNBUSDT',
+    side: 'SHORT',
+    rawPrice: 100,
+    stopLoss: 102,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: openTs,
+  });
+  assert.ok(dualShortOpen.position);
+  dualDoc = dualShortOpen.doc;
+  const dualShortPos = dualShortOpen.position;
+  const dualShortTp = dualShortPos.entry_price - 1.5 * dualShortPos.initial_risk_r;
+
+  const dualLongOpen = openPaperPosition(dualDoc, {
+    symbol: 'XRPUSDT',
+    side: 'LONG',
+    rawPrice: 100,
+    stopLoss: 98,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: openTs,
+  });
+  assert.ok(dualLongOpen.position);
+  dualDoc = dualLongOpen.doc;
+  const dualLongPos = dualLongOpen.position;
+  const dualLongTp = dualLongPos.entry_price + 1.5 * dualLongPos.initial_risk_r;
+
+  const dualScan = runLocalPaperScanCycle(
+    dualDoc,
+    [
+      {
+        symbol: 'BNBUSDT',
+        markPrice: 96.5, // Even though close is below TP, same 5m bar hit BOTH high >= 102 AND low <= dualShortTp!
+        candles15m: flat15m,
+        candles5m: [
+          {
+            timestamp: bar5mTs,
+            open: 100,
+            high: 102.5, // Hits SL (102)
+            low: dualShortTp - 0.5, // Also hits 1.5R TP
+            close: 96.5,
+            volume: 2000,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+      {
+        symbol: 'XRPUSDT',
+        markPrice: 103.5, // Even though close is above TP, same 5m bar hit BOTH low <= 98 AND high >= dualLongTp!
+        candles15m: flat15m,
+        candles5m: [
+          {
+            timestamp: bar5mTs,
+            open: 100,
+            high: dualLongTp + 0.5, // Hits 1.5R TP
+            low: 97.5, // Also hits SL (98)
+            close: 103.5,
+            volume: 2000,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar5mTs + 120_000
+  );
+  assert.equal(dualScan.partialClosed, 0, 'Same-bar dual hit must NEVER execute TP');
+  assert.equal(dualScan.closed, 2, 'Both LONG and SHORT same-bar dual hits must conservatively close via Stop-Loss');
+  assert.equal(dualScan.doc.positions.length, 0);
+  const bnbDualTrade = dualScan.doc.trades.find((t) => t.symbol === 'BNBUSDT')!;
+  const xrpDualTrade = dualScan.doc.trades.find((t) => t.symbol === 'XRPUSDT')!;
+  assert.ok(bnbDualTrade.close_reason.includes('保守优先止损'));
+  assert.ok(xrpDualTrade.close_reason.includes('保守优先止损'));
+  assert.ok(Math.abs(bnbDualTrade.exit_price - 102 * (1 + 0.0003)) < 1e-6);
+  assert.ok(Math.abs(xrpDualTrade.exit_price - 98 * (1 - 0.0003)) < 1e-6);
+
+  // --- 5. Fixed Take-Profit 5m Wick -> settles at exact take_profit with Maker 0.02% & 0 exit slip ---
+  let fixedDoc = createDefaultPaperDoc(10000, cfg, 'wick-fixed-tp', openTs);
+  const fixedOpen = openPaperPosition(fixedDoc, {
+    symbol: 'DOGEUSDT',
+    side: 'SHORT',
+    rawPrice: 100,
+    stopLoss: 104,
+    takeProfit: 95,
+    originStrategy: 'EXTREME_FUNDING_REVERSAL',
+    entryRegime: 'EXTREME_SENTIMENT',
+    sizeMultiplier: 0.5,
+    timestampMs: openTs,
+  });
+  assert.ok(fixedOpen.position);
+  fixedDoc = fixedOpen.doc;
+  const fixedPos = fixedOpen.position;
+
+  const fixedScan = runLocalPaperScanCycle(
+    fixedDoc,
+    [
+      {
+        symbol: 'DOGEUSDT',
+        markPrice: 98.5, // Bounced back above fixed TP 95
+        candles15m: flat15m,
+        candles5m: [
+          {
+            timestamp: bar5mTs,
+            open: 98.0,
+            high: 99.0,
+            low: 94.6, // Touched fixed TP 95
+            close: 98.5,
+            volume: 700,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar5mTs + 120_000
+  );
+  assert.equal(fixedScan.closed, 1);
+  const fixedTrade = fixedScan.doc.trades[0];
+  assert.ok(Math.abs(fixedTrade.exit_price - 95) < 1e-9, 'Fixed TP must settle at exact 95 with 0 exit slippage');
+  const expectedFixedMakerFee = fixedPos.entry_fee_remaining + fixedPos.remaining_qty * 95 * 0.0002;
+  assert.ok(Math.abs(fixedTrade.fee - expectedFixedMakerFee) < 1e-6, 'Fixed TP must charge exact 0.02% Maker fee');
+
+  // --- 6. Pre-Entry 5m Candle Guard: bar opened BEFORE pos.opened_at must NOT falsely trigger SL ---
+  let preDoc = createDefaultPaperDoc(10000, cfg, 'wick-pre-entry', openTs);
+  const preOpen = openPaperPosition(preDoc, {
+    symbol: 'AVAXUSDT',
+    side: 'LONG',
+    rawPrice: 100,
+    stopLoss: 98,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: openTs + 90_000, // Opened 90s AFTER openTs (inside the openTs 5m bar!)
+  });
+  assert.ok(preOpen.position);
+  preDoc = preOpen.doc;
+
+  const preScan = runLocalPaperScanCycle(
+    preDoc,
+    [
+      {
+        symbol: 'AVAXUSDT',
+        markPrice: 100.8,
+        candles15m: flat15m,
+        candles5m: [
+          {
+            timestamp: openTs, // Started BEFORE pos.opened_at (openTs + 90s)!
+            open: 96.5,
+            high: 101.0,
+            low: 96.0, // Pre-entry breakout origin below SL 98!
+            close: 100.8,
+            volume: 1500,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    openTs + 180_000
+  );
+  assert.equal(preScan.closed, 0, 'Pre-entry 5m bar low must NOT falsely stop out a newly opened position');
+  assert.equal(preScan.doc.positions.length, 1);
+});
