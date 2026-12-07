@@ -556,6 +556,7 @@ export default function App() {
         safePatch.max_concurrent_positions = Math.min(5, Math.max(1, Math.round(safePatch.max_concurrent_positions)));
       }
       const nextAcct: PaperAccount = { ...cur.account, ...safePatch };
+      let nextSnapshots = cur.equity_snapshots;
       if (
         safePatch.initial_balance !== undefined &&
         cur.positions.length === 0 &&
@@ -563,12 +564,24 @@ export default function App() {
       ) {
         nextAcct.wallet_balance = safePatch.initial_balance;
         nextAcct.daily_start_equity = safePatch.initial_balance;
+        nextSnapshots = [
+          {
+            id: 1,
+            timestamp: ts,
+            total_equity: safePatch.initial_balance,
+            wallet_balance: safePatch.initial_balance,
+            unrealized_pnl: 0,
+            used_margin: 0,
+            open_positions_count: 0,
+          },
+        ];
       }
       commitPaperDoc(
         {
           ...cur,
           updated_at: ts,
           account: nextAcct,
+          equity_snapshots: nextSnapshots,
         },
         true
       );

@@ -414,8 +414,9 @@ export function openPaperPosition(
   const maxMarginByCap = acct.total_equity * (effectiveCap / 100);
   const isolatedMargin = Math.min(riskBasedMargin, maxMarginByCap);
 
-  if (isolatedMargin < 15) {
-    return { doc, position: null, error: '单笔计算保证金过低 (< $15)' };
+  const minMarginUsd = Math.max(1, Math.min(15, acct.initial_balance * 0.02));
+  if (isolatedMargin < minMarginUsd) {
+    return { doc, position: null, error: `单笔计算保证金过低 (< $${minMarginUsd.toFixed(0)})` };
   }
 
   const notional = isolatedMargin * leverage;
