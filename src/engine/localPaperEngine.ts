@@ -27,7 +27,50 @@ import type {
   PaperStateResponse,
   PaperStats,
   PaperTrade,
+  ProfitProtectionStage,
 } from '../services/paperApi.ts';
+
+/** 3-Layer Profit Protection Constants (shared between scripts/cloud-runner.ts and frontend paper engine) */
+export const PAPER_BREAKEVEN_TRIGGER_R = 1.0; // Layer 1: move SL to breakeven + fee buffer at +1.0R
+export const PAPER_BREAKEVEN_FEE_BUFFER_PCT = 0.0015; // +0.15% buffer covering 0.02% Maker / 0.05% Taker + slippage
+export const PAPER_TRAILING_TRIGGER_R = 1.5; // Layer 2: enable trailing stop at +1.5R (or after 1.5R partial TP)
+export const PAPER_TRAILING_PULLBACK_R = 0.8; // Pullback 0.8R from peak/trough
+export const PAPER_TRAILING_PULLBACK_ATR = 1.5; // Or pullback 1.5 * ATR from peak/trough (tighter of the two)
+export const PAPER_TIME_STOP_HOURS = 12; // Layer 3: auto-exit if held > 12 hours without TP/SL
+export const PAPER_TIME_STOP_MS = PAPER_TIME_STOP_HOURS * 60 * 60 * 1000;
+
+export function calcBreakevenProtectedPrice(side: 'LONG' | 'SHORT', entryPrice: number): number {
+  return side === 'LONG'
+    ? entryPrice * (1 + PAPER_BREAKEVEN_FEE_BUFFER_PCT)
+    : entryPrice * (1 - PAPER_BREAKEVEN_FEE_BUFFER_PCT);
+}
+
+export function resolveProfitProtectionStage(
+  pos: Pick<
+    PaperPosition,
+    | 'side'
+    | 'entry_price'
+    | 'current_stop_loss'
+    | 'partial_tp_done'
+    | 'trailing_atr_mult'
+    | 'breakeven_armed'
+    | 'trailing_active'
+    | 'profit_protection_stage'
+  >
+): ProfitProtectionStage {
+  if (pos.trailing_active || pos.partial_tp_done || pos.trailing_atr_mult !== null) {
+    return 'TRAILING_1_5R';
+  }
+  if (
+    pos.breakeven_armed ||
+    pos.profit_protection_stage === 'BREAKEVEN_1R' ||
+    (pos.side === 'LONG' && pos.current_stop_loss >= pos.entry_price) ||
+    (pos.side === 'SHORT' && pos.current_stop_loss <= pos.entry_price)
+  ) {
+    return 'BREAKEVEN_1R';
+  }
+  return 'NONE';
+}
 
 export interface StoredPaperPosition extends PaperPosition {
   highest_price: number;
@@ -298,6 +341,8 @@ export function recomputeAccountDerived(doc: PersistedPaperDoc): PaperAccount {
     p.unrealized_roe_pct = p.isolated_margin > 0 ? (upnl / p.isolated_margin) * 100 : 0;
     p.remaining_ratio_pct = p.initial_qty > 0 ? (p.remaining_qty / p.initial_qty) * 100 : 100;
     p.margin_share_pct = total_equity > 0 ? (p.isolated_margin / total_equity) * 100 : 0;
+    p.trailing_peak_price = p.side === 'LONG' ? p.highest_price : p.lowest_price;
+    p.profit_protection_stage = resolveProfitProtectionStage(p);
   }
 
   doc.account = {
@@ -520,6 +565,13 @@ export function openPaperPosition(
     partial_tp_price: null,
     partial_tp_at: null,
     trailing_atr_mult: null,
+    breakeven_armed: false,
+    breakeven_price: null,
+    breakeven_at: null,
+    trailing_active: false,
+    trailing_r_mult: null,
+    trailing_peak_price: params.side === 'LONG' ? Math.max(params.rawPrice, fillPrice) : Math.min(params.rawPrice, fillPrice),
+    profit_protection_stage: 'NONE',
     tightened_by_high_vol: false,
     regime_switch_protected_count: 0,
     unrealized_pnl: calcUnrealized(params.side, fillPrice, params.rawPrice, qty),
@@ -566,6 +618,8 @@ export function closePaperPosition(
     isLiquidation?: boolean;
     /** 'MAKER' for limit orders (e.g., 1.5R partial TP -> makerFeeRate + 0 slippage); 'TAKER' for market orders */
     orderType?: 'MAKER' | 'TAKER';
+    /** Optional explicit audit event type (e.g. 'TIME_STOP') */
+    eventType?: string;
     timestampMs?: number;
   }
 ): { doc: PersistedPaperDoc; trade: PaperTrade | null } {
@@ -678,14 +732,23 @@ export function closePaperPosition(
   appendEquitySnapshot(doc, true, ts);
 
   const severity = isLiq ? 'CRITICAL' : netPnl >= 0 ? 'SUCCESS' : 'WARNING';
-  const evType = isLiq ? 'LIQUIDATION' : isPartial ? 'PARTIAL_CLOSE_1_5R' : 'AUTO_CLOSE';
+  const evType =
+    params.eventType ?? (isLiq ? 'LIQUIDATION' : isPartial ? 'PARTIAL_CLOSE_1_5R' : 'AUTO_CLOSE');
   const closeStratLabel = formatPaperStrategyLabel(pos.origin_strategy);
+  const titlePrefix =
+    evType === 'TIME_STOP'
+      ? 'TIME_STOP 超时平仓'
+      : isPartial
+        ? '部分减仓'
+        : isLiq
+          ? '模拟强平'
+          : '平仓成交';
   pushAlert(
     doc,
     evType,
     severity,
     pos.symbol,
-    `${isPartial ? '部分减仓' : isLiq ? '模拟强平' : '平仓成交'} ${pos.symbol} (${params.closeReason})`,
+    `${titlePrefix} ${pos.symbol} (${params.closeReason})`,
     `触发策略: ${closeStratLabel} | 平仓价 ${fillPrice.toFixed(4)} | 净盈亏 ${netPnl >= 0 ? '+' : '-'}$${Math.abs(netPnl).toFixed(2)} (${roePct >= 0 ? '+' : ''}${roePct.toFixed(2)}% ROE) | 费 $${totalFee.toFixed(2)}`,
     ts,
     pos.origin_strategy
@@ -726,7 +789,7 @@ function resolveMonitoringBars(
   nowTs: number
 ): MonitoringBar[] {
   const markPrice = feed.markPrice;
-  const minValidBarOpenMs = Math.max(pos.opened_at, pos.partial_tp_at ?? 0);
+  const minValidBarOpenMs = Math.max(pos.opened_at, pos.partial_tp_at ?? 0, pos.breakeven_at ?? 0);
   const candles5m = feed.candles5m;
 
   if (Array.isArray(candles5m) && candles5m.length > 0) {
@@ -783,6 +846,9 @@ export function runLocalPaperScanCycle(
   opened: number;
   partialClosed: number;
   closed: number;
+  breakevenMoved: number;
+  trailingUpdated: number;
+  timeStopped: number;
   highVolBlocked: number;
   cooldownBlocked: number;
 } {
@@ -793,6 +859,9 @@ export function runLocalPaperScanCycle(
   let opened = 0;
   let partialClosed = 0;
   let closed = 0;
+  let breakevenMoved = 0;
+  let trailingUpdated = 0;
+  let timeStopped = 0;
   let highVolBlocked = 0;
   let cooldownBlocked = 0;
 
@@ -931,19 +1000,27 @@ export function runLocalPaperScanCycle(
           (curPos.side === 'SHORT' && barLow <= curPos.take_profit));
       const sameBarTpHit = sameBarPartialTpHit || sameBarFixedTpHit;
 
-      // 2. Check Stop-Loss / Trailing Stop (ALWAYS prioritized conservatively over TP if same bar hits both!)
+      // 2. Check Stop-Loss / Breakeven Protection / Trailing Stop (ALWAYS prioritized conservatively over TP if same bar hits both!)
       const slHit =
         (curPos.side === 'LONG' && barLow <= curPos.current_stop_loss) ||
         (curPos.side === 'SHORT' && barHigh >= curPos.current_stop_loss);
       if (slHit) {
+        const beRef = calcBreakevenProtectedPrice(curPos.side, curPos.entry_price);
+        const isTrailingActive = Boolean(curPos.trailing_active || curPos.partial_tp_done || curPos.trailing_atr_mult !== null);
+        const slBeyondBreakeven =
+          curPos.side === 'LONG'
+            ? curPos.current_stop_loss > beRef * 1.0001
+            : curPos.current_stop_loss < beRef * 0.9999;
+
         let reason = '触发初始止损';
         if (curPos.tightened_by_high_vol) {
           reason = `高危波动收紧止损 (${cfg.highVolTightenAtr}×ATR)`;
-        } else if (curPos.partial_tp_done) {
-          reason =
-            Math.abs(curPos.current_stop_loss - curPos.entry_price) <= curPos.entry_price * 0.0008
-              ? '保本止损触发'
-              : `ATR 移动止盈 (${curPos.trailing_atr_mult ?? cfg.breakoutTrailingAtr}×ATR)`;
+        } else if (isTrailingActive && slBeyondBreakeven) {
+          const rMultShow = curPos.trailing_r_mult ?? PAPER_TRAILING_PULLBACK_R;
+          const atrMultShow = curPos.trailing_atr_mult ?? PAPER_TRAILING_PULLBACK_ATR;
+          reason = `追踪止盈触发 (${rMultShow}R / ${atrMultShow}×ATR 移动止盈)`;
+        } else if (curPos.breakeven_armed || isTrailingActive) {
+          reason = '保本保护止损触发 (+0.15% 费率缓冲)';
         }
         const isWickOnlySl =
           (curPos.side === 'LONG' && markPrice > curPos.current_stop_loss) ||
@@ -965,8 +1042,8 @@ export function runLocalPaperScanCycle(
         });
         doc = res.doc;
         if (res.trade) {
-          // Record stop-loss cooldown on losing / initial stop-outs (prevents repeated whipsaw entries)
-          if ((!curPos.partial_tp_done || res.trade.net_pnl < 0) && cooldownDurationMs > 0) {
+          // Record stop-loss cooldown only on net-losing stop-outs (never penalize profitable breakeven/trailing lock-ins)
+          if (res.trade.net_pnl < 0 && cooldownDurationMs > 0) {
             if (!doc.symbol_cooldown_until) doc.symbol_cooldown_until = {};
             doc.symbol_cooldown_until[curPos.symbol] = ts + cooldownDurationMs;
           }
@@ -989,7 +1066,7 @@ export function runLocalPaperScanCycle(
           positionId: curPos.id,
           rawExitPrice: partialTpTrigger,
           exitRegime: curRegime,
-          closeReason: `${rMult.toFixed(1)}R 限价减仓 (${Math.round(closeRatio * 100)}% · Maker${tpTag}) + 止损移至保本`,
+          closeReason: `${rMult.toFixed(1)}R 限价减仓 (${Math.round(closeRatio * 100)}% · Maker${tpTag}) + 开启追踪止盈`,
           closeRatio,
           orderType: 'MAKER',
           timestampMs: ts,
@@ -997,14 +1074,21 @@ export function runLocalPaperScanCycle(
         doc = res.doc;
         const updatedPos = doc.positions.find((p) => p.id === curPos.id);
         if (updatedPos) {
+          const bePrice = calcBreakevenProtectedPrice(updatedPos.side, updatedPos.entry_price);
           updatedPos.partial_tp_done = true;
           updatedPos.partial_tp_price = partialTpTrigger;
           updatedPos.partial_tp_at = bar.timestamp;
+          updatedPos.breakeven_armed = true;
+          updatedPos.breakeven_price = bePrice;
+          updatedPos.breakeven_at = updatedPos.breakeven_at ?? bar.timestamp;
           updatedPos.current_stop_loss =
             updatedPos.side === 'LONG'
-              ? Math.max(updatedPos.current_stop_loss, updatedPos.entry_price)
-              : Math.min(updatedPos.current_stop_loss, updatedPos.entry_price);
-          updatedPos.trailing_atr_mult = cfg.breakoutTrailingAtr;
+              ? Math.max(updatedPos.current_stop_loss, bePrice)
+              : Math.min(updatedPos.current_stop_loss, bePrice);
+          updatedPos.trailing_active = true;
+          updatedPos.trailing_r_mult = PAPER_TRAILING_PULLBACK_R;
+          updatedPos.trailing_atr_mult = PAPER_TRAILING_PULLBACK_ATR;
+          updatedPos.profit_protection_stage = 'TRAILING_1_5R';
           updatedPos.updated_at = ts;
         }
         partialClosed++;
@@ -1038,27 +1122,128 @@ export function runLocalPaperScanCycle(
         break;
       }
 
-      // 4. Update HWM/LWM & Ratchet 2.0xATR Trailing Stop AFTER checking SL on this bar (no same-bar lookahead)
+      // 4. Update Peak/Trough & Apply Layer 1 (1.0R Auto-Breakeven +0.15%) + Layer 2 (1.5R Trailing Stop 0.8R / 1.5*ATR)
+      //    Runs STRICTLY AFTER checking SL on this bar (zero retroactive same-bar lookahead!)
       const livePos = doc.positions.find((p) => p.id === posId);
       if (livePos) {
+        const prevHigh = livePos.highest_price;
+        const prevLow = livePos.lowest_price;
         livePos.highest_price = Math.max(livePos.highest_price, barHigh);
         livePos.lowest_price = Math.min(livePos.lowest_price, barLow);
-        if (livePos.trailing_atr_mult !== null && atr15m > 0) {
-          const trailDist = livePos.trailing_atr_mult * atr15m;
+        livePos.trailing_peak_price =
+          livePos.side === 'LONG' ? livePos.highest_price : livePos.lowest_price;
+        if (livePos.highest_price !== prevHigh || livePos.lowest_price !== prevLow) {
+          mutated = true;
+        }
+
+        const riskR = Math.max(livePos.initial_risk_r, 1e-9);
+        const peakFavorable =
+          livePos.side === 'LONG'
+            ? livePos.highest_price - livePos.entry_price
+            : livePos.entry_price - livePos.lowest_price;
+        const peakR = peakFavorable / riskR;
+        const bePrice = calcBreakevenProtectedPrice(livePos.side, livePos.entry_price);
+
+        // Layer 1: 1.0R Auto-Breakeven (+0.15% fee buffer)
+        if (!livePos.breakeven_armed && peakR >= PAPER_BREAKEVEN_TRIGGER_R) {
+          const improved =
+            livePos.side === 'LONG'
+              ? bePrice > livePos.current_stop_loss
+              : bePrice < livePos.current_stop_loss;
+          if (improved) {
+            livePos.current_stop_loss = bePrice;
+          }
+          livePos.breakeven_armed = true;
+          livePos.breakeven_price = bePrice;
+          livePos.breakeven_at = bar.timestamp;
+          if (!livePos.trailing_active) {
+            livePos.profit_protection_stage = 'BREAKEVEN_1R';
+          }
+          livePos.updated_at = ts;
+          breakevenMoved++;
+          mutated = true;
+          pushAlert(
+            doc,
+            'PROFIT_PROTECT_BREAKEVEN',
+            'SUCCESS',
+            livePos.symbol,
+            `1.0R 自动推保本 ${livePos.symbol} (保本保护中)`,
+            `触发策略: ${formatPaperStrategyLabel(livePos.origin_strategy)} | 最高浮盈已达 +${peakR.toFixed(2)}R，止损已自动上移/下移至保护价 ${livePos.current_stop_loss.toFixed(4)}（含 +0.15% 手续费缓冲，杜绝浮盈转亏）`,
+            ts,
+            livePos.origin_strategy
+          );
+        }
+
+        // Layer 2: 1.5R Trailing Stop activation (works both after 1.5R partial TP and for any position reaching >= 1.5R)
+        if (!livePos.trailing_active && (livePos.partial_tp_done || peakR >= PAPER_TRAILING_TRIGGER_R)) {
+          livePos.breakeven_armed = true;
+          livePos.breakeven_price = bePrice;
+          livePos.current_stop_loss =
+            livePos.side === 'LONG'
+              ? Math.max(livePos.current_stop_loss, bePrice)
+              : Math.min(livePos.current_stop_loss, bePrice);
+          livePos.trailing_active = true;
+          livePos.trailing_r_mult = PAPER_TRAILING_PULLBACK_R;
+          livePos.trailing_atr_mult = PAPER_TRAILING_PULLBACK_ATR;
+          livePos.profit_protection_stage = 'TRAILING_1_5R';
+          livePos.updated_at = ts;
+          mutated = true;
+        }
+
+        // Ratchet Trailing Stop: lock in profits when price pulls back min(0.8R, 1.5 * ATR) from peak/trough
+        if (livePos.trailing_active || livePos.trailing_atr_mult !== null) {
+          const rMult = livePos.trailing_r_mult ?? PAPER_TRAILING_PULLBACK_R;
+          const atrMult = livePos.trailing_atr_mult ?? PAPER_TRAILING_PULLBACK_ATR;
+          const rDist = rMult * livePos.initial_risk_r;
+          const atrDist = atr15m > 0 ? atrMult * atr15m : rDist;
+          const trailDist = Math.min(rDist, atrDist);
+
           if (livePos.side === 'LONG') {
-            const cand = livePos.highest_price - trailDist;
-            if (cand > livePos.current_stop_loss) {
+            const cand = Math.max(bePrice, livePos.highest_price - trailDist);
+            if (cand > livePos.current_stop_loss + 1e-12) {
               livePos.current_stop_loss = cand;
+              livePos.profit_protection_stage = 'TRAILING_1_5R';
+              livePos.updated_at = ts;
+              trailingUpdated++;
               mutated = true;
             }
           } else {
-            const cand = livePos.lowest_price + trailDist;
-            if (cand < livePos.current_stop_loss) {
+            const cand = Math.min(bePrice, livePos.lowest_price + trailDist);
+            if (cand < livePos.current_stop_loss - 1e-12) {
               livePos.current_stop_loss = cand;
+              livePos.profit_protection_stage = 'TRAILING_1_5R';
+              livePos.updated_at = ts;
+              trailingUpdated++;
               mutated = true;
             }
           }
         }
+      }
+    }
+
+    // 5. Layer 3: Time Stop (TIME_STOP) — auto-close if held > 12 hours without closing via TP/SL
+    const postBarPos = doc.positions.find((p) => p.id === posId);
+    if (postBarPos && ts - postBarPos.opened_at > PAPER_TIME_STOP_MS) {
+      const heldHours = (ts - postBarPos.opened_at) / 3_600_000;
+      const res = closePaperPosition(doc, {
+        positionId: postBarPos.id,
+        rawExitPrice: markPrice,
+        exitRegime: curRegime,
+        closeReason: `TIME_STOP (持仓超过 ${PAPER_TIME_STOP_HOURS}h 自动平仓 · 已持仓 ${heldHours.toFixed(1)}h)`,
+        closeRatio: 1.0,
+        orderType: 'TAKER',
+        eventType: 'TIME_STOP',
+        timestampMs: ts,
+      });
+      doc = res.doc;
+      if (res.trade) {
+        if (res.trade.net_pnl < 0 && cooldownDurationMs > 0) {
+          if (!doc.symbol_cooldown_until) doc.symbol_cooldown_until = {};
+          doc.symbol_cooldown_until[postBarPos.symbol] = ts + cooldownDurationMs;
+        }
+        closed++;
+        timeStopped++;
+        mutated = true;
       }
     }
   }
@@ -1137,12 +1322,28 @@ export function runLocalPaperScanCycle(
   recomputeAccountDerived(doc);
   appendEquitySnapshot(doc, mutated, ts);
   const tfLabel = cfg.signalTimeframe || '15m';
-  doc.last_scan_summary = `纯放量突破动量(${tfLabel}) | 扫描 ${regimeMap.size} 标的 | 新开 ${opened} | 1.5R减仓 ${partialClosed} | 平仓 ${closed}${cooldownBlocked > 0 ? ` | 冷却拦截 ${cooldownBlocked}` : ''}`;
+  const protectParts: string[] = [];
+  if (breakevenMoved > 0) protectParts.push(`1R保本 ${breakevenMoved}`);
+  if (trailingUpdated > 0) protectParts.push(`追踪上移 ${trailingUpdated}`);
+  if (timeStopped > 0) protectParts.push(`TIME_STOP ${timeStopped}`);
+  if (cooldownBlocked > 0) protectParts.push(`冷却拦截 ${cooldownBlocked}`);
+  doc.last_scan_summary = `纯放量突破动量(${tfLabel}) | 扫描 ${regimeMap.size} 标的 | 新开 ${opened} | 1.5R减仓 ${partialClosed} | 平仓 ${closed}${protectParts.length > 0 ? ` | ${protectParts.join(' · ')}` : ''}`;
   if (mutated) {
     doc.updated_at = ts;
   }
 
-  return { doc, mutated, opened, partialClosed, closed, highVolBlocked, cooldownBlocked };
+  return {
+    doc,
+    mutated,
+    opened,
+    partialClosed,
+    closed,
+    breakevenMoved,
+    trailingUpdated,
+    timeStopped,
+    highVolBlocked,
+    cooldownBlocked,
+  };
 }
 
 /**

@@ -47,6 +47,8 @@ export interface PaperStats {
   realized_net_pnl: number;
 }
 
+export type ProfitProtectionStage = 'NONE' | 'BREAKEVEN_1R' | 'TRAILING_1_5R';
+
 export interface PaperPosition {
   id: string;
   symbol: string;
@@ -70,6 +72,20 @@ export interface PaperPosition {
   partial_tp_done: boolean;
   partial_tp_price: number | null;
   trailing_atr_mult: number | null;
+  /** Layer 1 (1.0R): true once stop-loss has moved to entry +/- 0.15% fee buffer */
+  breakeven_armed?: boolean;
+  /** Exact breakeven protected price (entry * (1 +/- 0.0015)) */
+  breakeven_price?: number | null;
+  /** Bar open timestamp when 1.0R auto-breakeven fired */
+  breakeven_at?: number | null;
+  /** Layer 2 (1.5R): true once pullback trailing stop (min(0.8R, 1.5*ATR)) is active */
+  trailing_active?: boolean;
+  /** Trailing pullback R multiplier (default 0.8R) */
+  trailing_r_mult?: number | null;
+  /** Highest (LONG) or Lowest (SHORT) favorable extreme recorded since entry */
+  trailing_peak_price?: number | null;
+  /** Live profit protection stage persisted to Supabase for UI display */
+  profit_protection_stage?: ProfitProtectionStage;
   tightened_by_high_vol: boolean;
   regime_switch_protected_count: number;
   unrealized_pnl: number;

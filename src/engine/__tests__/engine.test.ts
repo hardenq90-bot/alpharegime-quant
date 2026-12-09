@@ -33,9 +33,11 @@ import { exportTradesToCsv, parseCustomCandlesData } from '../binanceFeed.ts';
 import { runParameterGridOptimization } from '../optimizer.ts';
 import {
   buildPaperStateResponse,
+  calcBreakevenProtectedPrice,
   closePaperPosition,
   createDefaultPaperDoc,
   openPaperPosition,
+  PAPER_TIME_STOP_MS,
   runLocalPaperScanCycle,
 } from '../localPaperEngine.ts';
 import {
@@ -1439,13 +1441,13 @@ test('5m Candle High/Low Wick Matching: TP (Maker 0.02% at TP), SL (Taker 0.05% 
   const shortEntryFee40 = shortPos.entry_fee_remaining * 0.4;
   const shortEntrySlip40 = shortPos.entry_slippage_remaining * 0.4;
 
-  // Bar 1 (just closed) spiked down below shortTrigger15R, then Bar 2 (forming) bounced back to 97.8 (above 1.5R TP ~96.955, below 2.0xATR trail ~98.20)!
+  // Bar 1 (just closed) spiked down below shortTrigger15R, then Bar 2 (forming) bounced back to 97.4 (above 1.5R TP ~96.955, below 1.5xATR trail ~97.80)!
   const shortScan = runLocalPaperScanCycle(
     shortDoc,
     [
       {
         symbol: 'BTCUSDT',
-        markPrice: 97.8, // Rebounded above shortTrigger15R (~96.955)!
+        markPrice: 97.4, // Rebounded above shortTrigger15R (~96.955)!
         candles15m: flat15m,
         candles5m: [
           {
@@ -1453,17 +1455,17 @@ test('5m Candle High/Low Wick Matching: TP (Maker 0.02% at TP), SL (Taker 0.05% 
             open: 99.0,
             high: 99.5,
             low: shortTrigger15R - 0.35, // Wicked through 1.5R TP!
-            close: 97.6,
+            close: 97.3,
             volume: 800,
             fundingRate: 0.0001,
             openInterest: 1e9,
           },
           {
             timestamp: bar5mNextTs,
-            open: 97.6,
-            high: 97.9, // Bounced above 1.5R TP, stays below 2.0xATR trailing stop (~98.20)
-            low: 97.4,
-            close: 97.8,
+            open: 97.3,
+            high: 97.5, // Bounced above 1.5R TP, stays below min(0.8R, 1.5xATR) trailing stop (~97.80)
+            low: 97.2,
+            close: 97.4,
             volume: 600,
             fundingRate: 0.0001,
             openInterest: 1e9,
@@ -1814,4 +1816,409 @@ test('5m Candle High/Low Wick Matching: TP (Maker 0.02% at TP), SL (Taker 0.05% 
   );
   assert.equal(preScan.closed, 0, 'Pre-entry 5m bar low must NOT falsely stop out a newly opened position');
   assert.equal(preScan.doc.positions.length, 1);
+});
+
+test('3-Layer Profit Protection: 1.0R Auto-Breakeven (+0.15% buffer), 1.5R Trailing Stop (0.8R / 1.5*ATR), 12h TIME_STOP & Cloud Persistence', () => {
+  const cfg: EngineConfig = { ...DEFAULT_ENGINE_CONFIG };
+  const baseTs = Date.UTC(2026, 11, 8, 0, 0, 0);
+  // Build 15m bars with wider ATR (~2.4) so 1.5*ATR = 3.6 > 0.8R (~1.62) -> exercises 0.8R pullback branch cleanly
+  const wideAtr15m: Candle[] = [];
+  for (let i = 0; i < 80; i++) {
+    wideAtr15m.push({
+      timestamp: baseTs + i * 15 * 60 * 1000,
+      open: 100,
+      high: 101.2,
+      low: 98.8,
+      close: 100,
+      volume: 500,
+      fundingRate: 0.0001,
+      openInterest: 1e9,
+    });
+  }
+  // Build 15m bars with tighter ATR (~0.6) so 1.5*ATR = 0.9 < 0.8R (~1.62) -> exercises 1.5*ATR pullback branch cleanly
+  const tightAtr15m: Candle[] = wideAtr15m.map((c) => ({
+    ...c,
+    high: 100.3,
+    low: 99.7,
+  }));
+
+  const openTs = wideAtr15m[wideAtr15m.length - 1].timestamp + 15 * 60 * 1000;
+  const bar1Ts = openTs + 5 * 60 * 1000;
+  const bar2Ts = bar1Ts + 5 * 60 * 1000;
+  const bar3Ts = bar2Ts + 5 * 60 * 1000;
+  const neutralRegime = evaluateRegimeBar(
+    'BTCUSDT',
+    '1H',
+    makeMacroIndicator({ adx14: 15, ema20: 100, ema50: 100, ema60: 100, close: 100 }),
+    createInitialRegimeState(),
+    cfg
+  );
+
+  // --- Layer 1 (LONG): 1.0R Auto-Breakeven +0.15% Fee Buffer prevents winner from turning into a loss ---
+  let beLongDoc = createDefaultPaperDoc(10000, cfg, 'profit-protect-be-long', openTs);
+  const openLong = openPaperPosition(beLongDoc, {
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    rawPrice: 100,
+    stopLoss: 98,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: openTs,
+  });
+  assert.ok(openLong.position);
+  beLongDoc = openLong.doc;
+  const lp = openLong.position;
+  const expectedBeLong = calcBreakevenProtectedPrice('LONG', lp.entry_price); // entry * 1.0015
+  assert.ok(Math.abs(expectedBeLong - lp.entry_price * 1.0015) < 1e-9);
+
+  // Bar 1 reaches +1.10R (above 1.0R, below 1.5R) -> moves SL to entry * 1.0015 & marks BREAKEVEN_1R
+  const scanBeLongArm = runLocalPaperScanCycle(
+    beLongDoc,
+    [
+      {
+        symbol: 'BTCUSDT',
+        markPrice: lp.entry_price + 1.05 * lp.initial_risk_r,
+        candles15m: wideAtr15m,
+        candles5m: [
+          {
+            timestamp: bar1Ts,
+            open: lp.entry_price,
+            high: lp.entry_price + 1.1 * lp.initial_risk_r, // +1.10R
+            low: lp.entry_price - 0.2,
+            close: lp.entry_price + 1.05 * lp.initial_risk_r,
+            volume: 900,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar1Ts + 60_000
+  );
+  assert.equal(scanBeLongArm.breakevenMoved, 1, '1.0R reached must trigger auto-breakeven');
+  assert.equal(scanBeLongArm.partialClosed, 0);
+  assert.equal(scanBeLongArm.closed, 0);
+  const armedLongPos = scanBeLongArm.doc.positions[0];
+  assert.equal(armedLongPos.breakeven_armed, true);
+  assert.equal(armedLongPos.profit_protection_stage, 'BREAKEVEN_1R');
+  assert.ok(Math.abs(armedLongPos.current_stop_loss - expectedBeLong) < 1e-9);
+  assert.ok(scanBeLongArm.doc.alerts.some((a) => a.event_type === 'PROFIT_PROTECT_BREAKEVEN'));
+
+  // Verify Supabase JSON serialization + normalizePaperDoc preserves dynamic SL & protection stage
+  const roundTripped = normalizePaperDoc(JSON.parse(JSON.stringify(scanBeLongArm.doc)), 'supabase-reload');
+  assert.ok(roundTripped);
+  assert.equal(roundTripped.positions[0].profit_protection_stage, 'BREAKEVEN_1R');
+  assert.equal(roundTripped.positions[0].breakeven_armed, true);
+  assert.ok(Math.abs(roundTripped.positions[0].current_stop_loss - expectedBeLong) < 1e-9);
+
+  // Bar 2 reverses all the way down past entry -> exits at protected breakeven price (+0.15% buffer) with NET PROFIT > 0!
+  const scanBeLongExit = runLocalPaperScanCycle(
+    roundTripped,
+    [
+      {
+        symbol: 'BTCUSDT',
+        markPrice: 99.0,
+        candles15m: wideAtr15m,
+        candles5m: [
+          {
+            timestamp: bar2Ts,
+            open: 101.0,
+            high: 101.1,
+            low: 98.8, // Drops below expectedBeLong (~100.18)
+            close: 99.0,
+            volume: 1100,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar2Ts + 60_000
+  );
+  assert.equal(scanBeLongExit.closed, 1);
+  const beLongTrade = scanBeLongExit.doc.trades[0];
+  assert.ok(beLongTrade.close_reason.includes('保本保护止损'));
+  assert.ok(Math.abs(beLongTrade.exit_price - expectedBeLong * (1 - 0.0003)) < 1e-6);
+  assert.ok(beLongTrade.net_pnl > 0, `0.15% fee buffer must keep net_pnl > 0 even after Taker+slippage, got ${beLongTrade.net_pnl}`);
+
+  // --- Layer 1 (SHORT): 1.0R Auto-Breakeven -0.15% Fee Buffer ---
+  let beShortDoc = createDefaultPaperDoc(10000, cfg, 'profit-protect-be-short', openTs);
+  const openShort = openPaperPosition(beShortDoc, {
+    symbol: 'ETHUSDT',
+    side: 'SHORT',
+    rawPrice: 100,
+    stopLoss: 102,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: openTs,
+  });
+  assert.ok(openShort.position);
+  beShortDoc = openShort.doc;
+  const sp = openShort.position;
+  const expectedBeShort = calcBreakevenProtectedPrice('SHORT', sp.entry_price); // entry * 0.9985
+
+  const scanBeShortArm = runLocalPaperScanCycle(
+    beShortDoc,
+    [
+      {
+        symbol: 'ETHUSDT',
+        markPrice: sp.entry_price - 1.08 * sp.initial_risk_r,
+        candles15m: wideAtr15m,
+        candles5m: [
+          {
+            timestamp: bar1Ts,
+            open: sp.entry_price,
+            high: sp.entry_price + 0.2,
+            low: sp.entry_price - 1.12 * sp.initial_risk_r, // +1.12R favorable for SHORT
+            close: sp.entry_price - 1.08 * sp.initial_risk_r,
+            volume: 900,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar1Ts + 60_000
+  );
+  assert.equal(scanBeShortArm.breakevenMoved, 1);
+  assert.ok(Math.abs(scanBeShortArm.doc.positions[0].current_stop_loss - expectedBeShort) < 1e-9);
+  assert.equal(scanBeShortArm.doc.positions[0].profit_protection_stage, 'BREAKEVEN_1R');
+
+  const scanBeShortExit = runLocalPaperScanCycle(
+    scanBeShortArm.doc,
+    [
+      {
+        symbol: 'ETHUSDT',
+        markPrice: 100.8,
+        candles15m: wideAtr15m,
+        candles5m: [
+          {
+            timestamp: bar2Ts,
+            open: 98.5,
+            high: 101.0, // Spikes back above expectedBeShort (~99.82)
+            low: 98.4,
+            close: 100.8,
+            volume: 1000,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar2Ts + 60_000
+  );
+  assert.equal(scanBeShortExit.closed, 1);
+  assert.ok(scanBeShortExit.doc.trades[0].net_pnl > 0, 'SHORT 1.0R breakeven +0.15% buffer must protect net profit > 0');
+
+  // --- Layer 2: 1.5R Trailing Stop (0.8R pullback when ATR wide, and 1.5*ATR pullback when ATR tight) ---
+  let trailDoc = createDefaultPaperDoc(10000, cfg, 'profit-protect-trail', openTs);
+  const openTrail = openPaperPosition(trailDoc, {
+    symbol: 'SOLUSDT',
+    side: 'LONG',
+    rawPrice: 100,
+    stopLoss: 98,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: openTs,
+  });
+  assert.ok(openTrail.position);
+  trailDoc = openTrail.doc;
+  const tpPos = openTrail.position;
+
+  // Bar 1 hits 1.5R partial TP (40%) and runs up to peak 108.0 -> with wide ATR (2.4, 1.5*ATR=3.6), 0.8R (~1.624) governs!
+  const peak1 = 108.0;
+  const expectedTrailSl08R = peak1 - 0.8 * tpPos.initial_risk_r;
+  const scanTrailRun = runLocalPaperScanCycle(
+    trailDoc,
+    [
+      {
+        symbol: 'SOLUSDT',
+        markPrice: 107.6,
+        candles15m: wideAtr15m,
+        candles5m: [
+          {
+            timestamp: bar1Ts,
+            open: 101.0,
+            high: peak1,
+            low: 100.8,
+            close: 107.6,
+            volume: 1400,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar1Ts + 60_000
+  );
+  assert.equal(scanTrailRun.partialClosed, 1);
+  assert.equal(scanTrailRun.doc.positions.length, 1);
+  const trailingPos = scanTrailRun.doc.positions[0];
+  assert.equal(trailingPos.trailing_active, true);
+  assert.equal(trailingPos.profit_protection_stage, 'TRAILING_1_5R');
+  assert.equal(trailingPos.highest_price, peak1);
+  assert.ok(
+    Math.abs(trailingPos.current_stop_loss - expectedTrailSl08R) < 1e-6,
+    `Expected 0.8R trailing SL ${expectedTrailSl08R}, got ${trailingPos.current_stop_loss}`
+  );
+
+  // Bar 2 switches to tight ATR (0.6 -> 1.5*ATR = 0.9 < 0.8R = 1.624) and pushes peak to 109.0 -> 1.5*ATR governs!
+  const peak2 = 109.0;
+  const scanTrailTight = runLocalPaperScanCycle(
+    scanTrailRun.doc,
+    [
+      {
+        symbol: 'SOLUSDT',
+        markPrice: 108.7,
+        candles15m: tightAtr15m,
+        candles5m: [
+          {
+            timestamp: bar2Ts,
+            open: 107.8,
+            high: peak2,
+            low: 107.5, // Safely above expectedTrailSl08R (~106.38)
+            close: 108.7,
+            volume: 1100,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar2Ts + 60_000
+  );
+  const tightenedPos = scanTrailTight.doc.positions[0];
+  const expectedTrailSlAtr = peak2 - 1.5 * 0.6; // 108.1
+  assert.ok(
+    Math.abs(tightenedPos.current_stop_loss - expectedTrailSlAtr) < 0.05,
+    `Expected 1.5*ATR (~${expectedTrailSlAtr}) trailing SL, got ${tightenedPos.current_stop_loss}`
+  );
+
+  // Bar 3 pulls back through trailing SL -> closes remaining 60% in strong locked-in profit!
+  const lockedSl = tightenedPos.current_stop_loss;
+  const scanTrailExit = runLocalPaperScanCycle(
+    scanTrailTight.doc,
+    [
+      {
+        symbol: 'SOLUSDT',
+        markPrice: lockedSl - 0.4,
+        candles15m: tightAtr15m,
+        candles5m: [
+          {
+            timestamp: bar3Ts,
+            open: 108.6,
+            high: 108.7,
+            low: lockedSl - 0.5,
+            close: lockedSl - 0.4,
+            volume: 1200,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    bar3Ts + 60_000
+  );
+  assert.equal(scanTrailExit.closed, 1);
+  assert.equal(scanTrailExit.doc.positions.length, 0);
+  assert.ok(scanTrailExit.doc.trades[0].close_reason.includes('追踪止盈'));
+  assert.ok(scanTrailExit.doc.trades[0].net_pnl > 0, 'Trailing stop exit must lock in positive net profit');
+
+  // --- Layer 3: 12-Hour Time Stop (TIME_STOP) ---
+  let timeDoc = createDefaultPaperDoc(10000, cfg, 'profit-protect-timestop', openTs);
+  const openTime = openPaperPosition(timeDoc, {
+    symbol: 'BNBUSDT',
+    side: 'LONG',
+    rawPrice: 100,
+    stopLoss: 97,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: openTs,
+  });
+  assert.ok(openTime.position);
+  timeDoc = openTime.doc;
+
+  // At 11h 55m: MUST remain open (under 12h limit)
+  const ts11h55m = openTs + PAPER_TIME_STOP_MS - 5 * 60 * 1000;
+  const scanBefore12h = runLocalPaperScanCycle(
+    timeDoc,
+    [
+      {
+        symbol: 'BNBUSDT',
+        markPrice: 100.4,
+        candles15m: wideAtr15m,
+        candles5m: [
+          {
+            timestamp: ts11h55m - 60_000,
+            open: 100.2,
+            high: 100.6,
+            low: 100.1,
+            close: 100.4,
+            volume: 400,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    ts11h55m
+  );
+  assert.equal(scanBefore12h.timeStopped, 0, 'Position held 11h55m must NOT trigger 12h TIME_STOP');
+  assert.equal(scanBefore12h.doc.positions.length, 1);
+
+  // At 12h 05m (still no TP/SL hit): MUST auto-close and explicitly mark TIME_STOP in trade & alert!
+  const ts12h05m = openTs + PAPER_TIME_STOP_MS + 5 * 60 * 1000;
+  const scanAfter12h = runLocalPaperScanCycle(
+    scanBefore12h.doc,
+    [
+      {
+        symbol: 'BNBUSDT',
+        markPrice: 100.5,
+        candles15m: wideAtr15m,
+        candles5m: [
+          {
+            timestamp: ts12h05m - 60_000,
+            open: 100.3,
+            high: 100.7,
+            low: 100.2,
+            close: 100.5,
+            volume: 420,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: neutralRegime,
+      },
+    ],
+    cfg,
+    ts12h05m
+  );
+  assert.equal(scanAfter12h.timeStopped, 1, 'Position held > 12h without TP/SL must trigger TIME_STOP');
+  assert.equal(scanAfter12h.closed, 1);
+  assert.equal(scanAfter12h.doc.positions.length, 0);
+  const timeTrade = scanAfter12h.doc.trades[0];
+  assert.ok(timeTrade.close_reason.includes('TIME_STOP'), `Expected TIME_STOP in close_reason, got ${timeTrade.close_reason}`);
+  const timeAlert = scanAfter12h.doc.alerts[0];
+  assert.equal(timeAlert.event_type, 'TIME_STOP');
+  assert.ok(timeAlert.title.includes('TIME_STOP'));
 });

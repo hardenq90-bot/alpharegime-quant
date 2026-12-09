@@ -11,7 +11,8 @@ import {
 } from 'lucide-react';
 import type { LiveFeedStatus } from '../engine/binanceFeed.ts';
 import type { EngineConfig, MarketRegime, SymbolLiveState } from '../engine/types.ts';
-import type { PaperPosition, PaperStateResponse } from '../services/paperApi.ts';
+import type { PaperPosition, PaperStateResponse, ProfitProtectionStage } from '../services/paperApi.ts';
+import { resolveProfitProtectionStage } from '../engine/localPaperEngine.ts';
 import { formatPrice, RegimeBadge, StrategyPill } from './RegimeBadge.tsx';
 
 interface ScannerTableProps {
@@ -410,6 +411,8 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                   marginPct: number;
                   remainingPct: number;
                   unrealPnl: number;
+                  currentStopLoss: number;
+                  protectionStage: ProfitProtectionStage;
                   partialTpDone: boolean;
                   tightenedByHighVol: boolean;
                   protectedCount: number;
@@ -431,6 +434,8 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                       marginPct: sharePct,
                       remainingPct: remPct,
                       unrealPnl: backendPos.unrealized_pnl,
+                      currentStopLoss: backendPos.current_stop_loss,
+                      protectionStage: resolveProfitProtectionStage(backendPos),
                       partialTpDone: backendPos.partial_tp_done,
                       tightenedByHighVol: backendPos.tightened_by_high_vol,
                       protectedCount: backendPos.regime_switch_protected_count,
@@ -448,12 +453,20 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                     p.side === 'LONG'
                       ? (lastBar.close - p.entryPrice) * p.remainingQty
                       : (p.entryPrice - lastBar.close) * p.remainingQty;
+                  const localStage: ProfitProtectionStage = p.partialTpDone
+                    ? 'TRAILING_1_5R'
+                    : (p.side === 'LONG' && p.currentStopLoss >= p.entryPrice) ||
+                        (p.side === 'SHORT' && p.currentStopLoss <= p.entryPrice)
+                      ? 'BREAKEVEN_1R'
+                      : 'NONE';
                   displayPos = {
                     side: p.side,
                     marginUsd,
                     marginPct,
                     remainingPct: Math.round(remRatio * 100),
                     unrealPnl,
+                    currentStopLoss: p.currentStopLoss,
+                    protectionStage: localStage,
                     partialTpDone: p.partialTpDone,
                     tightenedByHighVol: p.tightenedByHighVol,
                     protectedCount: p.regimeSwitchProtectedCount,
@@ -681,15 +694,30 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                               浮盈 {displayPos.unrealPnl >= 0 ? '+' : '-'}$
                               {Math.abs(displayPos.unrealPnl).toFixed(1)}
                             </span>
+                            <span
+                              className={`${
+                                displayPos.protectionStage === 'TRAILING_1_5R'
+                                  ? 'text-cyan-300'
+                                  : displayPos.protectionStage === 'BREAKEVEN_1R'
+                                    ? 'text-emerald-300'
+                                    : 'text-slate-400'
+                              }`}
+                            >
+                              SL ${formatPrice(displayPos.currentStopLoss)}
+                            </span>
+                            {displayPos.protectionStage === 'TRAILING_1_5R' ? (
+                              <span className="font-sans px-1 rounded bg-cyan-500/20 text-cyan-300">
+                                追踪止盈中
+                              </span>
+                            ) : displayPos.protectionStage === 'BREAKEVEN_1R' ? (
+                              <span className="font-sans px-1 rounded bg-emerald-500/20 text-emerald-300">
+                                保本保护中
+                              </span>
+                            ) : null}
                             {displayPos.tightenedByHighVol && (
                               <span className="inline-flex items-center gap-0.5 px-1 rounded bg-rose-500/20 text-rose-300">
                                 <AlertTriangle className="w-2.5 h-2.5" />
                                 1.0×ATR收紧
-                              </span>
-                            )}
-                            {displayPos.partialTpDone && (
-                              <span className="px-1 rounded bg-cyan-500/20 text-cyan-300">
-                                1.5R已保本
                               </span>
                             )}
                             {displayPos.protectedCount > 0 && (

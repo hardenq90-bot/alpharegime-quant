@@ -4,8 +4,12 @@ import {
   supabase,
 } from '../config/supabase.ts';
 import {
+  calcBreakevenProtectedPrice,
   createDefaultPaperDoc,
+  PAPER_TRAILING_PULLBACK_ATR,
+  PAPER_TRAILING_PULLBACK_R,
   recomputeAccountDerived,
+  resolveProfitProtectionStage,
 } from '../engine/localPaperEngine.ts';
 import type { PersistedPaperDoc } from '../engine/localPaperEngine.ts';
 import {
@@ -217,14 +221,57 @@ export function normalizePaperDoc(
       max_concurrent_positions: 0,
     },
     positions: Array.isArray(inner.positions)
-      ? (inner.positions as PersistedPaperDoc['positions']).map((p) => ({
-          ...p,
-          highest_price: Number(p.highest_price ?? Math.max(p.entry_price, p.mark_price)),
-          lowest_price: Number(p.lowest_price ?? Math.min(p.entry_price, p.mark_price)),
-          entry_fee_remaining: Number(p.entry_fee_remaining ?? 0),
-          entry_slippage_remaining: Number(p.entry_slippage_remaining ?? 0),
-          partial_tp_at: p.partial_tp_at != null ? Number(p.partial_tp_at) : null,
-        }))
+      ? (inner.positions as PersistedPaperDoc['positions']).map((p) => {
+          const highest = Number(p.highest_price ?? Math.max(p.entry_price, p.mark_price));
+          const lowest = Number(p.lowest_price ?? Math.min(p.entry_price, p.mark_price));
+          const trailingActive = Boolean(
+            p.trailing_active || p.partial_tp_done || p.trailing_atr_mult != null
+          );
+          const breakevenArmed = Boolean(
+            p.breakeven_armed ||
+              trailingActive ||
+              (p.side === 'LONG' && p.current_stop_loss >= p.entry_price) ||
+              (p.side === 'SHORT' && p.current_stop_loss <= p.entry_price)
+          );
+          const normalized = {
+            ...p,
+            highest_price: highest,
+            lowest_price: lowest,
+            entry_fee_remaining: Number(p.entry_fee_remaining ?? 0),
+            entry_slippage_remaining: Number(p.entry_slippage_remaining ?? 0),
+            partial_tp_at: p.partial_tp_at != null ? Number(p.partial_tp_at) : null,
+            breakeven_armed: breakevenArmed,
+            breakeven_price:
+              p.breakeven_price != null
+                ? Number(p.breakeven_price)
+                : breakevenArmed
+                  ? calcBreakevenProtectedPrice(p.side, p.entry_price)
+                  : null,
+            breakeven_at: p.breakeven_at != null ? Number(p.breakeven_at) : null,
+            trailing_active: trailingActive,
+            trailing_r_mult:
+              p.trailing_r_mult != null
+                ? Number(p.trailing_r_mult)
+                : trailingActive
+                  ? PAPER_TRAILING_PULLBACK_R
+                  : null,
+            trailing_atr_mult: trailingActive
+              ? p.trailing_active && p.trailing_atr_mult != null
+                ? Number(p.trailing_atr_mult)
+                : PAPER_TRAILING_PULLBACK_ATR
+              : null,
+            trailing_peak_price:
+              p.trailing_peak_price != null
+                ? Number(p.trailing_peak_price)
+                : p.side === 'LONG'
+                  ? highest
+                  : lowest,
+          };
+          return {
+            ...normalized,
+            profit_protection_stage: resolveProfitProtectionStage(normalized),
+          };
+        })
       : [],
     trades: Array.isArray(inner.trades) ? (inner.trades as PersistedPaperDoc['trades']) : [],
     equity_snapshots: Array.isArray(inner.equity_snapshots) && inner.equity_snapshots.length > 0
