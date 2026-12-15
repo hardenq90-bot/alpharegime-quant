@@ -33,6 +33,7 @@ import {
 } from '../engine/localPaperEngine.ts';
 import type { MarketRegime, SignalTimeframe } from '../engine/types.ts';
 import { formatPrice, RegimeBadge } from './RegimeBadge.tsx';
+import { DailyPnlSection } from './DailyPnlSection.tsx';
 
 interface PaperTradingViewProps {
   paperState: PaperStateResponse | null;
@@ -739,6 +740,14 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
         </div>
       </div>
 
+      {/* Daily PnL Statistics Module (UTC+8 Beijing Time, aggregated directly from Supabase trades) */}
+      <DailyPnlSection
+        trades={trades}
+        unrealizedPnl={acct.unrealized_pnl}
+        openPositionsCount={positions.length}
+        nowMs={paperState.server_time_ms}
+      />
+
       {/* Equity Curve + Settings & Alerts 2-Column Grid */}
       <div className="grid grid-cols-1 2xl:grid-cols-12 gap-4">
         {/* Equity Curve Card */}
@@ -1111,7 +1120,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                trades.map((t) => (
+                trades.slice(0, 100).map((t) => (
                   <tr key={t.id} className="hover:bg-slate-800/30">
                     <td className="py-2.5 px-4 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">

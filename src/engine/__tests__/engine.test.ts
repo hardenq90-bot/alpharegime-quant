@@ -45,6 +45,8 @@ import {
   normalizePaperDoc,
   pushPaperStateToCloud,
 } from '../../services/paperCloudSync.ts';
+import { buildDailyPnlSummary, toBeijingDateKey } from '../dailyPnl.ts';
+import type { PaperTrade } from '../../services/paperApi.ts';
 
 function makeMacroIndicator(overrides: Partial<MacroIndicators> = {}): MacroIndicators {
   return {
@@ -2221,4 +2223,102 @@ test('3-Layer Profit Protection: 1.0R Auto-Breakeven (+0.15% buffer), 1.5R Trail
   const timeAlert = scanAfter12h.doc.alerts[0];
   assert.equal(timeAlert.event_type, 'TIME_STOP');
   assert.ok(timeAlert.title.includes('TIME_STOP'));
+});
+
+test('Daily PnL Aggregator: Beijing Time (UTC+8) natural day grouping, net PnL after fees/slippage, 14d/30d windows & full cloud trade passthrough', () => {
+  // 1. Exact UTC+8 midnight boundary check (15:59:59Z = 23:59:59 UTC+8; 16:00:00Z = next day 00:00:00 UTC+8)
+  const bjDec14Late = Date.UTC(2026, 11, 14, 15, 59, 59); // 2026-12-14 23:59:59 UTC+8
+  const bjDec15Zero = Date.UTC(2026, 11, 14, 16, 0, 0); // 2026-12-15 00:00:00 UTC+8
+  const bjDec15Noon = Date.UTC(2026, 11, 15, 4, 0, 0); // 2026-12-15 12:00:00 UTC+8
+  const bjNov25 = Date.UTC(2026, 10, 25, 6, 0, 0); // 2026-11-25 14:00:00 UTC+8 (20 days prior -> only in 30d window!)
+
+  assert.equal(toBeijingDateKey(bjDec14Late), '2026-12-14');
+  assert.equal(toBeijingDateKey(bjDec15Zero), '2026-12-15');
+  assert.equal(toBeijingDateKey(bjDec15Noon), '2026-12-15');
+
+  const mkTrade = (id: string, closed_at: number, net_pnl: number, fee: number, slippage = 0.05): PaperTrade => ({
+    id,
+    position_id: `POS-${id}`,
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    leverage: 5,
+    strategy: 'BREAKOUT_MOMENTUM',
+    entry_regime: 'TRENDING',
+    exit_regime: 'TRENDING',
+    opened_at: closed_at - 3600_000,
+    closed_at,
+    entry_price: 100,
+    exit_price: 101,
+    qty: 1,
+    notional: 101,
+    margin_released: 20,
+    fee,
+    slippage,
+    gross_pnl: net_pnl + fee + slippage, // Intentionally distinct from net_pnl to confirm net_pnl is used!
+    net_pnl,
+    roe_pct: (net_pnl / 20) * 100,
+    r_multiple: 1,
+    close_reason: '追踪止盈触发',
+    is_partial: false,
+  });
+
+  const sampleTrades: PaperTrade[] = [
+    mkTrade('T1', bjDec15Zero, 3.2, 0.12), // 2026-12-15 (win)
+    mkTrade('T2', bjDec15Noon, -1.1, 0.18), // 2026-12-15 (loss)
+    mkTrade('T3', bjDec15Noon + 60_000, 0.9, 0.1), // 2026-12-15 (win) -> Dec15 net=+3.0, 3 trades, 2/3=66.67%, fee=0.40
+    mkTrade('T4', bjDec14Late, -2.5, 0.25), // 2026-12-14 (loss) -> Dec14 net=-2.5, 1 trade, 0%, fee=0.25
+    mkTrade('T5', bjNov25, 4.5, 0.3), // 2026-11-25 (win) -> outside 14d, inside 30d!
+  ];
+
+  // 2. 14-day window anchored at 2026-12-15 12:00 UTC+8
+  const sum14 = buildDailyPnlSummary(sampleTrades, 14, bjDec15Noon);
+  assert.equal(sum14.todayKey, '2026-12-15');
+  assert.equal(sum14.series.length, 14);
+  assert.equal(sum14.series[0].dateKey, '2026-12-02');
+  assert.equal(sum14.series[13].dateKey, '2026-12-15');
+
+  // Verify Today (2026-12-15) exact net PnL, count, win rate, and cumulative fees
+  assert.ok(Math.abs(sum14.today.netPnl - 3.0) < 1e-9, `Expected today netPnl 3.0, got ${sum14.today.netPnl}`);
+  assert.equal(sum14.today.tradeCount, 3);
+  assert.equal(sum14.today.winCount, 2);
+  assert.equal(sum14.today.lossCount, 1);
+  assert.ok(Math.abs(sum14.today.winRatePct - (2 / 3) * 100) < 1e-6);
+  assert.ok(Math.abs(sum14.today.totalFees - 0.4) < 1e-9);
+
+  // Verify 2026-12-14 bucket captured the 23:59:59 UTC+8 trade (not leaked to Dec 15!)
+  const dec14 = sum14.series.find((b) => b.dateKey === '2026-12-14')!;
+  assert.ok(Math.abs(dec14.netPnl - -2.5) < 1e-9);
+  assert.equal(dec14.tradeCount, 1);
+  assert.equal(dec14.winRatePct, 0);
+  assert.ok(Math.abs(dec14.totalFees - 0.25) < 1e-9);
+
+  // Verify 14-day window excludes Nov 25 trade, and tableRows only lists active days newest-first
+  assert.ok(Math.abs(sum14.windowNetPnl - 0.5) < 1e-9);
+  assert.equal(sum14.windowTradeCount, 4);
+  assert.equal(sum14.tableRows.length, 2);
+  assert.equal(sum14.tableRows[0].dateKey, '2026-12-15');
+  assert.equal(sum14.tableRows[1].dateKey, '2026-12-14');
+
+  // 3. 30-day window includes Nov 25 trade!
+  const sum30 = buildDailyPnlSummary(sampleTrades, 30, bjDec15Noon);
+  assert.equal(sum30.series.length, 30);
+  assert.ok(Math.abs(sum30.windowNetPnl - 5.0) < 1e-9);
+  assert.equal(sum30.windowTradeCount, 5);
+  assert.equal(sum30.tableRows.length, 3);
+  assert.equal(sum30.tableRows[2].dateKey, '2026-11-25');
+
+  // 4. Empty trades still includes Today row cleanly
+  const emptySum = buildDailyPnlSummary([], 14, bjDec15Noon);
+  assert.equal(emptySum.tableRows.length, 1);
+  assert.equal(emptySum.tableRows[0].dateKey, '2026-12-15');
+  assert.equal(emptySum.tableRows[0].isToday, true);
+  assert.equal(emptySum.tableRows[0].tradeCount, 0);
+
+  // 5. buildPaperStateResponse passes through > 100 cloud trades without truncating Daily PnL history
+  const bigDoc = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, 'daily-pnl-full');
+  for (let i = 0; i < 150; i++) {
+    bigDoc.trades.push(mkTrade(`B${i}`, bjDec15Noon - i * 3600_000, 0.5, 0.05));
+  }
+  const resp = buildPaperStateResponse(bigDoc);
+  assert.equal(resp.trades.length, 150, 'buildPaperStateResponse must preserve all synced cloud trades for 30-day Daily PnL');
 });

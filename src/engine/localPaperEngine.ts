@@ -411,7 +411,7 @@ export function buildPaperStateResponse(doc: PersistedPaperDoc): PaperStateRespo
     account,
     stats,
     positions: copy.positions,
-    trades: copy.trades.slice(0, 100),
+    trades: copy.trades,
     equity_snapshots: copy.equity_snapshots,
     alerts: copy.alerts.slice(0, 50),
     last_scan_summary: copy.last_scan_summary,
@@ -716,7 +716,7 @@ export function closePaperPosition(
   };
 
   doc.trades.unshift(trade);
-  if (doc.trades.length > 300) doc.trades.length = 300;
+  if (doc.trades.length > 500) doc.trades.length = 500;
 
   if (isPartial) {
     pos.remaining_qty = Math.max(0, pos.remaining_qty - closeQty);
