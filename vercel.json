@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "regions": ["hkg1"],
   "functions": {
-    "api/market-bundle.ts": {
+    "api/market-bundle.js": {
       "maxDuration": 30
     }
   },
