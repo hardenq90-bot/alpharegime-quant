@@ -471,10 +471,10 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                       ? (lastBar.close - p.entryPrice) * p.remainingQty
                       : (p.entryPrice - lastBar.close) * p.remainingQty;
                   const localStage: ProfitProtectionStage = p.partialTpDone
-                    ? 'TRAILING_1_5R'
+                    ? 'HALF_CLOSED_1R'
                     : (p.side === 'LONG' && p.currentStopLoss >= p.entryPrice) ||
                         (p.side === 'SHORT' && p.currentStopLoss <= p.entryPrice)
-                      ? 'BREAKEVEN_1R'
+                      ? 'BREAKEVEN_0_6R'
                       : 'NONE';
                   displayPos = {
                     side: p.side,
@@ -713,22 +713,34 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                             </span>
                             <span
                               className={`${
-                                displayPos.protectionStage === 'TRAILING_1_5R'
-                                  ? 'text-cyan-300'
-                                  : displayPos.protectionStage === 'BREAKEVEN_1R'
-                                    ? 'text-emerald-300'
-                                    : 'text-slate-400'
+                                displayPos.protectionStage === 'TRAILING_2R'
+                                  ? 'text-violet-300'
+                                  : displayPos.protectionStage === 'TRAILING_1_2R'
+                                    ? 'text-cyan-300'
+                                    : displayPos.protectionStage === 'HALF_CLOSED_1R'
+                                      ? 'text-teal-300'
+                                      : displayPos.protectionStage === 'BREAKEVEN_0_6R'
+                                        ? 'text-emerald-300'
+                                        : 'text-slate-400'
                               }`}
                             >
                               SL ${formatPrice(displayPos.currentStopLoss)}
                             </span>
-                            {displayPos.protectionStage === 'TRAILING_1_5R' ? (
-                              <span className="font-sans px-1 rounded bg-cyan-500/20 text-cyan-300">
-                                追踪止盈中
+                            {displayPos.protectionStage === 'TRAILING_2R' ? (
+                              <span className="font-sans px-1 rounded bg-violet-500/20 text-violet-300">
+                                追踪锁利中(0.25R)
                               </span>
-                            ) : displayPos.protectionStage === 'BREAKEVEN_1R' ? (
+                            ) : displayPos.protectionStage === 'TRAILING_1_2R' ? (
+                              <span className="font-sans px-1 rounded bg-cyan-500/20 text-cyan-300">
+                                追踪锁利中(0.35R)
+                              </span>
+                            ) : displayPos.protectionStage === 'HALF_CLOSED_1R' ? (
+                              <span className="font-sans px-1 rounded bg-teal-500/20 text-teal-300">
+                                1.0R已平半仓
+                              </span>
+                            ) : displayPos.protectionStage === 'BREAKEVEN_0_6R' ? (
                               <span className="font-sans px-1 rounded bg-emerald-500/20 text-emerald-300">
-                                保本保护中
+                                0.6R保本
                               </span>
                             ) : null}
                             {displayPos.tightenedByHighVol && (

@@ -26,10 +26,12 @@ import type { CloudSyncStatus } from '../services/paperCloudSync.ts';
 import {
   PAPER_BREAKEVEN_TRIGGER_R,
   PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT,
+  PAPER_HALF_CLOSE_TRIGGER_R,
   PAPER_MAX_SAME_SIDE_POSITIONS,
+  PAPER_TIME_PROFIT_EXIT_HOURS,
   PAPER_TIME_STOP_HOURS,
-  PAPER_TRAILING_PULLBACK_ATR,
   PAPER_TRAILING_PULLBACK_R,
+  PAPER_TRAILING_TIGHT_PULLBACK_R,
   PAPER_TRAILING_TRIGGER_R,
   resolveProfitProtectionStage,
 } from '../engine/localPaperEngine.ts';
@@ -418,7 +420,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                 {paperState.last_scan_summary} · 累计扫描{' '}
                 <strong className="text-cyan-300">{acct.scan_count ?? acct.total_scans}</strong> 次
                 (云端持久化) · Maker {((acct.maker_fee_rate ?? 0.0002) * 100).toFixed(2)}% / Taker{' '}
-                {(acct.taker_fee_rate * 100).toFixed(2)}% · 市价滑点 {(acct.slippage_rate * 100).toFixed(2)}% · 5m插针撮合 · 三层利润保护(1R保本/1.5R追踪/12h TIME_STOP)
+                {(acct.taker_fee_rate * 100).toFixed(2)}% · 市价滑点 {(acct.slippage_rate * 100).toFixed(2)}% · 5m插针撮合 · 阶梯锁利(0.6R保本/1R平半+0.3R/1.2R追踪0.35R·2R收紧0.25R/6h正盈·12h止损)
               </p>
             </div>
           </div>
@@ -610,7 +612,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             </h3>
           </div>
           <span className="text-[11px] text-slate-400">
-            实时同步云端保护止损：1.0R保本(+0.15%) · 1.5R追踪(回撤 0.8R / 1.5×ATR) · 12h TIME_STOP
+            实时同步阶梯锁利：0.6R保本(+0.15%) · 1.0R平半(+0.3R底线) · 1.2R追踪(0.35R) / &gt;2R收紧(0.25R) · 6h正盈 / 12h超时
           </span>
         </div>
 
@@ -619,10 +621,10 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             <thead>
               <tr className="border-b border-slate-800 bg-[#0b1019] text-[11px] font-semibold text-slate-400 uppercase tracking-wider whitespace-nowrap">
                 <th className="py-2.5 px-4">币种 / 方向 / 杠杆</th>
-                <th className="py-2.5 px-3">触发策略 & 利润保护</th>
+                <th className="py-2.5 px-3">触发策略 & 锁利阶段</th>
                 <th className="py-2.5 px-3 text-right">开仓均价</th>
                 <th className="py-2.5 px-3 text-right">实时标记价</th>
-                <th className="py-2.5 px-3 text-right">最新保护止损 / 追踪目标</th>
+                <th className="py-2.5 px-3 text-right">动态保护止损 / 极值参考</th>
                 <th className="py-2.5 px-3 text-right">保证金 / 预估强平价</th>
                 <th className="py-2.5 px-3 text-right">实时盈亏 (USD / %)</th>
                 <th className="py-2.5 px-4 text-right">人工干预</th>
@@ -632,7 +634,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
               {positions.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-8 text-center text-slate-500 font-sans">
-                    当前无模拟持仓。{acct.auto_enabled ? `云端托管正全天候执行「纯放量突破动量（${signalTimeframe}）」策略（1.0R推保本+0.15% · 1.5R减仓并开启0.8R/1.5×ATR追踪止盈 · 12h TIME_STOP）。` : '请点击顶部「开启自动模拟交易」启动云端托管。'}
+                    当前无模拟持仓。{acct.auto_enabled ? `云端托管正全天候执行「纯放量突破动量（${signalTimeframe}）」阶梯锁利策略（0.6R推保本 · 1.0R平半仓+0.3R底线 · 1.2R/2.0R追踪锁利 · 6h正盈落袋）。` : '请点击顶部「开启自动模拟交易」启动云端托管。'}
                   </td>
                 </tr>
               ) : (
@@ -648,14 +650,22 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                   const stage = resolveProfitProtectionStage(pos);
                   const nowRef = paperState.server_time_ms || Date.now();
                   const heldHours = Math.max(0, (nowRef - pos.opened_at) / 3_600_000);
-                  const tp10r =
+                  const isPosUnreal = pos.unrealized_pnl > 0;
+                  const timeLimitH = isPosUnreal ? PAPER_TIME_PROFIT_EXIT_HOURS : PAPER_TIME_STOP_HOURS;
+                  const tp06r =
                     pos.side === 'LONG'
                       ? pos.entry_price + PAPER_BREAKEVEN_TRIGGER_R * pos.initial_risk_r
                       : pos.entry_price - PAPER_BREAKEVEN_TRIGGER_R * pos.initial_risk_r;
-                  const tp15r =
+                  const tp10r =
+                    pos.side === 'LONG'
+                      ? pos.entry_price + PAPER_HALF_CLOSE_TRIGGER_R * pos.initial_risk_r
+                      : pos.entry_price - PAPER_HALF_CLOSE_TRIGGER_R * pos.initial_risk_r;
+                  const tp12r =
                     pos.side === 'LONG'
                       ? pos.entry_price + PAPER_TRAILING_TRIGGER_R * pos.initial_risk_r
                       : pos.entry_price - PAPER_TRAILING_TRIGGER_R * pos.initial_risk_r;
+                  const peakR = pos.trailing_peak_r ?? 0;
+                  const isTrailing = stage === 'TRAILING_1_2R' || stage === 'TRAILING_2R';
                   return (
                   <tr key={pos.id} className="hover:bg-slate-800/35">
                     <td className="py-3 px-4 whitespace-nowrap">
@@ -675,13 +685,13 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                         <span>{pos.leverage}× 逐仓 · 名义 ${pos.notional.toFixed(1)}</span>
                         <span
                           className={`px-1 rounded border ${
-                            heldHours >= PAPER_TIME_STOP_HOURS - 2
+                            heldHours >= timeLimitH - 1.5
                               ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
                               : 'bg-slate-900 text-slate-400 border-slate-800'
                           }`}
-                          title={`单笔持仓超过 ${PAPER_TIME_STOP_HOURS} 小时未触发止盈/止损将自动触发 TIME_STOP 平仓`}
+                          title={`正浮盈超 ${PAPER_TIME_PROFIT_EXIT_HOURS}h 自动触发 TIME_PROFIT_EXIT 落袋；负浮盈维持 ${PAPER_TIME_STOP_HOURS}h TIME_STOP`}
                         >
-                          已持 {heldHours.toFixed(1)}h/{PAPER_TIME_STOP_HOURS}h
+                          已持 {heldHours.toFixed(1)}h/{timeLimitH}h{isPosUnreal ? '盈' : ''}
                         </span>
                       </div>
                     </td>
@@ -691,15 +701,28 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                       </div>
                       <div className="flex flex-wrap items-center gap-1 mt-1">
                         <RegimeBadge regime={pos.entry_regime as MarketRegime} compact />
-                        {stage === 'TRAILING_1_5R' ? (
-                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/35">
-                            追踪止盈中{pos.partial_tp_done ? ' · 已1.5R减仓' : ''}
+                        {stage === 'TRAILING_2R' ? (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/40">
+                            追踪锁利中 ({PAPER_TRAILING_TIGHT_PULLBACK_R}R)
                           </span>
-                        ) : stage === 'BREAKEVEN_1R' ? (
+                        ) : stage === 'TRAILING_1_2R' ? (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/35">
+                            追踪锁利中 ({PAPER_TRAILING_PULLBACK_R}R)
+                          </span>
+                        ) : stage === 'HALF_CLOSED_1R' ? (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-teal-500/20 text-teal-300 border border-teal-500/35">
+                            1.0R已平半仓 · 底线+0.3R
+                          </span>
+                        ) : stage === 'BREAKEVEN_0_6R' ? (
                           <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
-                            保本保护中 (+0.15%)
+                            0.6R保本 (+0.15%)
                           </span>
                         ) : null}
+                        {isTrailing && pos.partial_tp_done && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-teal-500/15 text-teal-300 border border-teal-500/30">
+                            1.0R已平半仓
+                          </span>
+                        )}
                         {pos.tightened_by_high_vol && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">
                             1.0×ATR收紧
@@ -717,34 +740,50 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                       <div className="flex items-center justify-end gap-1.5">
                         <span
                           className={`font-semibold ${
-                            stage === 'TRAILING_1_5R'
-                              ? 'text-cyan-300'
-                              : stage === 'BREAKEVEN_1R'
-                                ? 'text-emerald-300'
-                                : 'text-rose-300'
+                            stage === 'TRAILING_2R'
+                              ? 'text-violet-300'
+                              : stage === 'TRAILING_1_2R'
+                                ? 'text-cyan-300'
+                                : stage === 'HALF_CLOSED_1R'
+                                  ? 'text-teal-300'
+                                  : stage === 'BREAKEVEN_0_6R'
+                                    ? 'text-emerald-300'
+                                    : 'text-rose-300'
                           }`}
                         >
                           SL ${formatPrice(pos.current_stop_loss)}
                         </span>
-                        {stage === 'TRAILING_1_5R' && (
-                          <span className="font-sans text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/35">
-                            追踪止盈中
+                        {stage === 'TRAILING_2R' && (
+                          <span className="font-sans text-[10px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/35">
+                            追踪锁利中
                           </span>
                         )}
-                        {stage === 'BREAKEVEN_1R' && (
+                        {stage === 'TRAILING_1_2R' && (
+                          <span className="font-sans text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/35">
+                            追踪锁利中
+                          </span>
+                        )}
+                        {stage === 'HALF_CLOSED_1R' && (
+                          <span className="font-sans text-[10px] px-1.5 py-0.5 rounded bg-teal-500/15 text-teal-300 border border-teal-500/35">
+                            1.0R已平半仓
+                          </span>
+                        )}
+                        {stage === 'BREAKEVEN_0_6R' && (
                           <span className="font-sans text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
-                            保本保护中
+                            0.6R保本
                           </span>
                         )}
                       </div>
                       <div className="text-[10px] text-slate-400 mt-0.5">
                         {pos.take_profit !== null
                           ? `固定TP $${formatPrice(pos.take_profit)}`
-                          : stage === 'TRAILING_1_5R'
-                            ? `极值 $${formatPrice(pos.trailing_peak_price ?? pos.mark_price)} · 回撤 ${pos.trailing_r_mult ?? PAPER_TRAILING_PULLBACK_R}R / ${pos.trailing_atr_mult ?? PAPER_TRAILING_PULLBACK_ATR}×ATR`
-                            : stage === 'BREAKEVEN_1R'
-                              ? `已锁+0.15%缓冲 · 1.5R追踪 $${formatPrice(tp15r)}`
-                              : `1R保本 $${formatPrice(tp10r)} · 1.5R $${formatPrice(tp15r)}`}
+                          : isTrailing
+                            ? `极值 $${formatPrice(pos.trailing_peak_price ?? pos.mark_price)} (+${peakR.toFixed(2)}R) · 回撤${pos.trailing_r_mult ?? PAPER_TRAILING_PULLBACK_R}R`
+                            : stage === 'HALF_CLOSED_1R'
+                              ? `已抬至+0.3R · 1.2R追踪 $${formatPrice(tp12r)}`
+                              : stage === 'BREAKEVEN_0_6R'
+                                ? `已锁+0.15% · 1.0R平半 $${formatPrice(tp10r)}`
+                                : `0.6R保本 $${formatPrice(tp06r)} · 1.0R平半 $${formatPrice(tp10r)}`}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right whitespace-nowrap">
@@ -1228,15 +1267,20 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                         className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded border ${
                           t.is_partial
                             ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35'
-                            : t.close_reason.includes('TIME_STOP')
-                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                              : t.close_reason.includes('追踪止盈') || t.close_reason.includes('止盈')
-                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                                : t.close_reason.includes('保本保护')
-                                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                                  : t.close_reason.includes('强平') || t.close_reason.includes('止损')
-                                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
-                                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                            : t.close_reason.includes('TIME_PROFIT_EXIT')
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                              : t.close_reason.includes('TIME_STOP')
+                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                : t.close_reason.includes('追踪锁利') ||
+                                    t.close_reason.includes('追踪止盈') ||
+                                    t.close_reason.includes('底线止盈') ||
+                                    t.close_reason.includes('止盈')
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                  : t.close_reason.includes('保本保护')
+                                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                                    : t.close_reason.includes('强平') || t.close_reason.includes('止损')
+                                      ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                                      : 'bg-slate-800 text-slate-300 border-slate-700'
                         }`}
                       >
                         {t.close_reason}

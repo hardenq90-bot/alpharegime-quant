@@ -8,8 +8,9 @@ import {
   createDefaultPaperDoc,
   PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT,
   PAPER_MAX_SAME_SIDE_POSITIONS,
-  PAPER_TRAILING_PULLBACK_ATR,
   PAPER_TRAILING_PULLBACK_R,
+  PAPER_TRAILING_TIGHT_PULLBACK_R,
+  PAPER_TRAILING_TIGHT_TRIGGER_R,
   recomputeAccountDerived,
   resolveProfitProtectionStage,
 } from '../engine/localPaperEngine.ts';
@@ -242,15 +243,33 @@ export function normalizePaperDoc(
       ? (inner.positions as PersistedPaperDoc['positions']).map((p) => {
           const highest = Number(p.highest_price ?? Math.max(p.entry_price, p.mark_price));
           const lowest = Number(p.lowest_price ?? Math.min(p.entry_price, p.mark_price));
-          const trailingActive = Boolean(
-            p.trailing_active || p.partial_tp_done || p.trailing_atr_mult != null
-          );
+          const peakPrice =
+            p.trailing_peak_price != null
+              ? Number(p.trailing_peak_price)
+              : p.side === 'LONG'
+                ? highest
+                : lowest;
+          const riskR = Math.max(Number(p.initial_risk_r) || 1e-9, 1e-9);
+          const peakFav = p.side === 'LONG' ? peakPrice - p.entry_price : p.entry_price - peakPrice;
+          const peakR =
+            p.trailing_peak_r != null
+              ? Number(p.trailing_peak_r)
+              : Math.max(0, Number((peakFav / riskR).toFixed(3)));
+          const trailingActive = Boolean(p.trailing_active);
           const breakevenArmed = Boolean(
             p.breakeven_armed ||
+              p.partial_tp_done ||
               trailingActive ||
               (p.side === 'LONG' && p.current_stop_loss >= p.entry_price) ||
               (p.side === 'SHORT' && p.current_stop_loss <= p.entry_price)
           );
+          const resolvedTrailR = trailingActive
+            ? peakR > PAPER_TRAILING_TIGHT_TRIGGER_R
+              ? PAPER_TRAILING_TIGHT_PULLBACK_R
+              : p.trailing_r_mult === PAPER_TRAILING_TIGHT_PULLBACK_R
+                ? PAPER_TRAILING_TIGHT_PULLBACK_R
+                : PAPER_TRAILING_PULLBACK_R
+            : null;
           const normalized = {
             ...p,
             highest_price: highest,
@@ -258,6 +277,7 @@ export function normalizePaperDoc(
             entry_fee_remaining: Number(p.entry_fee_remaining ?? 0),
             entry_slippage_remaining: Number(p.entry_slippage_remaining ?? 0),
             partial_tp_at: p.partial_tp_at != null ? Number(p.partial_tp_at) : null,
+            sl_updated_at: p.sl_updated_at != null ? Number(p.sl_updated_at) : null,
             breakeven_armed: breakevenArmed,
             breakeven_price:
               p.breakeven_price != null
@@ -267,23 +287,10 @@ export function normalizePaperDoc(
                   : null,
             breakeven_at: p.breakeven_at != null ? Number(p.breakeven_at) : null,
             trailing_active: trailingActive,
-            trailing_r_mult:
-              p.trailing_r_mult != null
-                ? Number(p.trailing_r_mult)
-                : trailingActive
-                  ? PAPER_TRAILING_PULLBACK_R
-                  : null,
-            trailing_atr_mult: trailingActive
-              ? p.trailing_active && p.trailing_atr_mult != null
-                ? Number(p.trailing_atr_mult)
-                : PAPER_TRAILING_PULLBACK_ATR
-              : null,
-            trailing_peak_price:
-              p.trailing_peak_price != null
-                ? Number(p.trailing_peak_price)
-                : p.side === 'LONG'
-                  ? highest
-                  : lowest,
+            trailing_r_mult: resolvedTrailR,
+            trailing_atr_mult: null,
+            trailing_peak_price: peakPrice,
+            trailing_peak_r: peakR,
           };
           return {
             ...normalized,

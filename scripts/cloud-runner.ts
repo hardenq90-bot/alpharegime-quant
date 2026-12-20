@@ -8,9 +8,10 @@
  * 2. Fetch live USDT-M perpetual 15m klines, funding rates & OI from Binance Futures
  *    (with automatic OKX Perpetual failover if the cloud runner IP hits Binance HTTP 451).
  * 3. Run the pure Volume Breakout Momentum (15m default) strategy 24/7 with Isolated-Margin
- *    Risk Engine (<=20% margin cap, unlimited total positions with 1-per-symbol & strict anti-overdraft guard,
- *    3-layer profit protection: 1.0R auto-breakeven +0.15% buffer, 1.5R 40% partial close + 0.8R/1.5xATR trailing stop,
- *    12h TIME_STOP auto-exit, daily -5% loss lock, liquidation guard; High-Vol lock/1.0xATR tighten & Bollinger/Extreme disabled).
+ *    Risk Engine (<=20% margin cap, <=3 per direction with signal ranking, strict anti-overdraft guard,
+ *    tightened tiered profit-locking: 0.6R breakeven +0.15%, 1.0R 50% half-close + +0.3R SL floor,
+ *    1.2R trailing 0.35R / >2.0R trailing 0.25R, 6h positive TIME_PROFIT_EXIT & 12h negative TIME_STOP,
+ *    UTC+8 -4% daily realized loss circuit breaker, liquidation guard).
  * 4. Optional async Webhook notification push for any newly opened/reduced/closed/blocked events.
  * 5. Guarded write back to Supabase (with pre-write Anti-Overwrite Guard + mid-run reset/settings reconciliation).
  */
@@ -20,13 +21,18 @@ import { getSignalGroupSize } from '../src/engine/indicators.ts';
 import {
   buildPaperStateResponse,
   createDefaultPaperDoc,
+  formatProtectionStageLabel,
   PAPER_BREAKEVEN_FEE_BUFFER_PCT,
   PAPER_BREAKEVEN_TRIGGER_R,
   PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT,
+  PAPER_HALF_CLOSE_FLOOR_R,
+  PAPER_HALF_CLOSE_TRIGGER_R,
   PAPER_MAX_SAME_SIDE_POSITIONS,
+  PAPER_TIME_PROFIT_EXIT_HOURS,
   PAPER_TIME_STOP_HOURS,
-  PAPER_TRAILING_PULLBACK_ATR,
   PAPER_TRAILING_PULLBACK_R,
+  PAPER_TRAILING_TIGHT_PULLBACK_R,
+  PAPER_TRAILING_TIGHT_TRIGGER_R,
   PAPER_TRAILING_TRIGGER_R,
   resolveProfitProtectionStage,
   runLocalPaperScanCycle,
@@ -228,11 +234,13 @@ async function main(): Promise<void> {
   const activeCfg = { ...DEFAULT_ENGINE_CONFIG, ...finalDoc.engine_config };
   const elapsedMs = Date.now() - startedAt;
 
-  // Explicitly log any TIME_STOP, 1.0R breakeven, circuit-breaker, or same-side ranking events emitted during this cloud cycle
+  // Explicitly log any TIME_PROFIT_EXIT, TIME_STOP, 0.6R breakeven, 1.0R half-close, circuit-breaker, or same-side ranking events
   for (const al of newAlerts) {
     if (
+      al.event_type === 'TIME_PROFIT_EXIT' ||
       al.event_type === 'TIME_STOP' ||
       al.event_type === 'PROFIT_PROTECT_BREAKEVEN' ||
+      al.event_type === 'PARTIAL_CLOSE_1R' ||
       al.event_type === 'RISK_DAILY_LOSS_LOCK' ||
       al.event_type === 'RISK_DAILY_LOSS_UNLOCK' ||
       al.event_type === 'RISK_SAME_SIDE_CAP' ||
@@ -257,24 +265,20 @@ async function main(): Promise<void> {
       ? finalState.positions
           .map((p) => {
             const stage = resolveProfitProtectionStage(p);
-            const stageLabel =
-              stage === 'TRAILING_1_5R'
-                ? '追踪止盈中'
-                : stage === 'BREAKEVEN_1R'
-                  ? '保本保护中'
-                  : '初始止损';
+            const stageLabel = formatProtectionStageLabel(stage);
+            const peakR = (p.trailing_peak_r ?? 0).toFixed(2);
             const heldH = Math.max(0, (finalDoc.updated_at - p.opened_at) / 3_600_000).toFixed(1);
-            return `${p.symbol}(${p.side} SL=${p.current_stop_loss.toFixed(4)} ${stageLabel} ${heldH}h)`;
+            return `${p.symbol}(${p.side} SL=${p.current_stop_loss.toFixed(4)} ${stageLabel} 峰值+${peakR}R ${heldH}h)`;
           })
           .join(', ')
       : '无持仓';
 
   console.log(
     `[Step 3-5] Synced to Supabase successfully in ${elapsedMs}ms!\n` +
-      `  Strategy Mode    : 纯放量突破动量（${activeCfg.signalTimeframe || '15m'} · 三层利润保护）\n` +
-      `  Profit Protect   : ${PAPER_BREAKEVEN_TRIGGER_R.toFixed(1)}R推保本(+${(PAPER_BREAKEVEN_FEE_BUFFER_PCT * 100).toFixed(2)}%) | ${PAPER_TRAILING_TRIGGER_R.toFixed(1)}R追踪(${PAPER_TRAILING_PULLBACK_R}R/${PAPER_TRAILING_PULLBACK_ATR}×ATR) | ${PAPER_TIME_STOP_HOURS}h TIME_STOP\n` +
+      `  Strategy Mode    : 纯放量突破动量（${activeCfg.signalTimeframe || '15m'} · 阶梯锁利保护）\n` +
+      `  Profit Protect   : ${PAPER_BREAKEVEN_TRIGGER_R}R推保本(+${(PAPER_BREAKEVEN_FEE_BUFFER_PCT * 100).toFixed(2)}%) | ${PAPER_HALF_CLOSE_TRIGGER_R.toFixed(1)}R平半仓(底线+${PAPER_HALF_CLOSE_FLOOR_R}R) | ${PAPER_TRAILING_TRIGGER_R}R追踪(${PAPER_TRAILING_PULLBACK_R}R) / >${PAPER_TRAILING_TIGHT_TRIGGER_R.toFixed(1)}R收紧(${PAPER_TRAILING_TIGHT_PULLBACK_R}R) | ${PAPER_TIME_PROFIT_EXIT_HOURS}h正盈落袋 / ${PAPER_TIME_STOP_HOURS}h超时止损\n` +
       `  Correlation Risk : 多 ${longCount}/${maxSameSide} | 空 ${shortCount}/${maxSameSide} (总持仓不限 · 信号按评分/量比择优) | 单日熔断: ${breakerLabel}\n` +
-      `  Fee / Slippage   : Maker ${((a.maker_fee_rate ?? 0.0002) * 100).toFixed(2)}% (止盈/1.5R限价0滑点) / Taker ${(a.taker_fee_rate * 100).toFixed(2)}% (市价/止损滑点 ${(a.slippage_rate * 100).toFixed(2)}%)\n` +
+      `  Fee / Slippage   : Maker ${((a.maker_fee_rate ?? 0.0002) * 100).toFixed(2)}% (1.0R平半限价0滑点) / Taker ${(a.taker_fee_rate * 100).toFixed(2)}% (市价/止损滑点 ${(a.slippage_rate * 100).toFixed(2)}%)\n` +
       `  Wick Matching    : 5m K线高低点插针撮合=ON (${synced5mCount}/${feeds.length} 标的) · 同K线双触优先止损\n` +
       `  Guard Profile    : 高危锁仓=OFF, 高危1.0×ATR收紧=OFF, 布林带回归=OFF, 极端反转=OFF, 止损冷却=${activeCfg.stopLossCooldownBars ?? 3}bars\n` +
       `  Summary          : ${finalDoc.last_scan_summary}\n` +
@@ -283,7 +287,7 @@ async function main(): Promise<void> {
       `  Used / Available : $${a.used_margin.toFixed(2)} / $${a.available_balance.toFixed(2)} (diff=$${Math.abs(a.used_margin + a.available_balance - a.wallet_balance).toFixed(6)})\n` +
       `  Open Positions   : ${finalState.positions.length} / 不限 [多 ${longCount}/${maxSameSide} | 空 ${shortCount}/${maxSameSide}] (${posProtectionSummary})\n` +
       `  Scan Count       : ${run.prevScanCount} -> ${run.nextScanCount} (persisted to Supabase)\n` +
-      `  Trades Executed  : opened=${run.cycle.opened}, partial_1.5R=${run.cycle.partialClosed}, closed=${run.cycle.closed}, breakeven_1R=${run.cycle.breakevenMoved}, trailing_upd=${run.cycle.trailingUpdated}, TIME_STOP=${run.cycle.timeStopped}, total_history=${finalState.stats.total_trades}\n` +
+      `  Trades Executed  : opened=${run.cycle.opened}, half_1R=${run.cycle.partialClosed}, closed=${run.cycle.closed}, be_0.6R=${run.cycle.breakevenMoved}, trail_upd=${run.cycle.trailingUpdated}, TIME_PROFIT_EXIT=${run.cycle.timeProfitExited}, TIME_STOP=${run.cycle.timeStopped}, total_history=${finalState.stats.total_trades}\n` +
       `  Risk Blocks      : same_side_blocked=${run.cycle.sameSideBlocked}, cooldown_blocked=${run.cycle.cooldownBlocked}, daily_loss_locked=${a.daily_loss_locked}\n` +
       `  Updated At (UTC) : ${new Date(finalDoc.updated_at).toISOString()}`
   );
