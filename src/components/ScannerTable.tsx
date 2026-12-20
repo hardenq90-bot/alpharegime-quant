@@ -12,7 +12,7 @@ import {
 import type { LiveFeedStatus } from '../engine/binanceFeed.ts';
 import type { EngineConfig, MarketRegime, SymbolLiveState } from '../engine/types.ts';
 import type { PaperPosition, PaperStateResponse, ProfitProtectionStage } from '../services/paperApi.ts';
-import { resolveProfitProtectionStage } from '../engine/localPaperEngine.ts';
+import { PAPER_MAX_SAME_SIDE_POSITIONS, resolveProfitProtectionStage } from '../engine/localPaperEngine.ts';
 import { formatPrice, RegimeBadge, StrategyPill } from './RegimeBadge.tsx';
 
 interface ScannerTableProps {
@@ -63,6 +63,9 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
         availableMargin: a.available_balance,
         unrealizedPnl: a.unrealized_pnl,
         openCount: paperState.positions.length,
+        longCount: a.long_positions_count ?? paperState.positions.filter((p) => p.side === 'LONG').length,
+        shortCount: a.short_positions_count ?? paperState.positions.filter((p) => p.side === 'SHORT').length,
+        maxSameSide: a.max_same_side_positions ?? PAPER_MAX_SAME_SIDE_POSITIONS,
         leverage: a.leverage,
         dailyLossLocked: a.daily_loss_locked,
       };
@@ -98,6 +101,9 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
       availableMargin: avail,
       unrealizedPnl: unreal,
       openCount: openCnt,
+      longCount: symbols.filter((s) => s.position?.side === 'LONG').length,
+      shortCount: symbols.filter((s) => s.position?.side === 'SHORT').length,
+      maxSameSide: PAPER_MAX_SAME_SIDE_POSITIONS,
       leverage: lev,
       dailyLossLocked: false,
     };
@@ -229,13 +235,24 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
           <span className="text-slate-700 hidden sm:inline">|</span>
 
           <div className="flex items-center gap-1.5 whitespace-nowrap">
-            <span className="text-slate-400 font-sans">当前持仓数</span>
+            <span className="text-slate-400 font-sans">当前持仓</span>
             <span
               className="px-2 py-0.5 rounded font-bold border bg-slate-800 text-slate-100 border-slate-700"
-              title="不限总持仓数量（同标的最多 1 仓，受可用保证金严格防透支约束）"
+              title={`总持仓不限；同方向上限 ${poolSummary.maxSameSide} 个（单标的最多 1 仓，受可用保证金防透支约束）`}
             >
-              {poolSummary.openCount} / 不限
+              <span className={poolSummary.longCount >= poolSummary.maxSameSide ? 'text-amber-300' : 'text-emerald-300'}>
+                多 {poolSummary.longCount}/{poolSummary.maxSameSide}
+              </span>
+              <span className="text-slate-500 mx-1">|</span>
+              <span className={poolSummary.shortCount >= poolSummary.maxSameSide ? 'text-amber-300' : 'text-rose-300'}>
+                空 {poolSummary.shortCount}/{poolSummary.maxSameSide}
+              </span>
             </span>
+            {poolSummary.dailyLossLocked && (
+              <span className="font-sans text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 font-semibold">
+                单日熔断中
+              </span>
+            )}
           </div>
         </div>
 

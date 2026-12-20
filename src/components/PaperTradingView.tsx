@@ -25,6 +25,8 @@ import type {
 import type { CloudSyncStatus } from '../services/paperCloudSync.ts';
 import {
   PAPER_BREAKEVEN_TRIGGER_R,
+  PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT,
+  PAPER_MAX_SAME_SIDE_POSITIONS,
   PAPER_TIME_STOP_HOURS,
   PAPER_TRAILING_PULLBACK_ATR,
   PAPER_TRAILING_PULLBACK_R,
@@ -175,8 +177,11 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
   const [riskPctInput, setRiskPctInput] = useState<string>(
     String(acct?.risk_per_trade_pct ?? 1.5)
   );
+  const [maxSameSideInput, setMaxSameSideInput] = useState<string>(
+    String(acct?.max_same_side_positions ?? PAPER_MAX_SAME_SIDE_POSITIONS)
+  );
   const [maxDailyLossInput, setMaxDailyLossInput] = useState<string>(
-    String(acct?.max_daily_loss_pct ?? 5)
+    String(acct?.max_daily_loss_pct ?? PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT)
   );
   const [webhookUrlInput, setWebhookUrlInput] = useState<string>(acct?.webhook_url ?? '');
   const [resetModalOpen, setResetModalOpen] = useState<boolean>(false);
@@ -191,6 +196,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
       setInitialInput(String(acct.initial_balance));
       setLeverageInput(String(acct.leverage));
       setRiskPctInput(String(acct.risk_per_trade_pct));
+      setMaxSameSideInput(String(acct.max_same_side_positions ?? PAPER_MAX_SAME_SIDE_POSITIONS));
       setMaxDailyLossInput(String(acct.max_daily_loss_pct));
       setWebhookUrlInput(acct.webhook_url || '');
     }
@@ -198,31 +204,42 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
     acct?.initial_balance,
     acct?.leverage,
     acct?.risk_per_trade_pct,
+    acct?.max_same_side_positions,
     acct?.max_daily_loss_pct,
     acct?.webhook_url,
   ]);
 
   const writesLocked = !isCloudLoaded || busyAction !== null;
   const pendingResetBalance = Math.max(100, Number(initialInput) || 10000);
+  const currentMaxSameSide = acct?.max_same_side_positions ?? PAPER_MAX_SAME_SIDE_POSITIONS;
   const riskDraftDirty = Boolean(
     acct &&
       (Number(leverageInput) !== acct.leverage ||
         Number(riskPctInput) !== acct.risk_per_trade_pct ||
+        Number(maxSameSideInput) !== currentMaxSameSide ||
         Number(maxDailyLossInput) !== acct.max_daily_loss_pct)
   );
 
   const handleSaveRiskSettings = () => {
     const leverage = Math.max(1, Math.min(25, Math.round(Number(leverageInput) || 5)));
     const risk_per_trade_pct = Math.max(0.2, Math.min(10, Number(riskPctInput) || 1.5));
-    const max_daily_loss_pct = Math.max(1, Math.min(30, Number(maxDailyLossInput) || 5));
+    const max_same_side_positions = Math.max(
+      1,
+      Math.min(10, Math.round(Number(maxSameSideInput) || PAPER_MAX_SAME_SIDE_POSITIONS))
+    );
+    const max_daily_loss_pct = Math.max(
+      0.5,
+      Math.min(30, Number(maxDailyLossInput) || PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT)
+    );
     onUpdateConfig(
       {
         leverage,
         risk_per_trade_pct,
         max_concurrent_positions: 0,
+        max_same_side_positions,
         max_daily_loss_pct,
       },
-      `已保存风控参数：${leverage}× 杠杆 · 单笔风险 ${risk_per_trade_pct}% · 单日限额 -${max_daily_loss_pct}% · 总持仓数不限`
+      `已保存风控参数：${leverage}× 杠杆 · 单笔风险 ${risk_per_trade_pct}% · 同向上限 ${max_same_side_positions} · 单日熔断 -${max_daily_loss_pct}% (UTC+8)`
     );
   };
 
@@ -303,6 +320,12 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
       ? eqChart.pts[hoverSnapIdx]
       : eqChart.pts[eqChart.pts.length - 1];
 
+  const maxSameSide = acct.max_same_side_positions ?? PAPER_MAX_SAME_SIDE_POSITIONS;
+  const longCount = acct.long_positions_count ?? positions.filter((p) => p.side === 'LONG').length;
+  const shortCount = acct.short_positions_count ?? positions.filter((p) => p.side === 'SHORT').length;
+  const dailyRealizedPct = acct.daily_realized_pnl_pct ?? 0;
+  const dailyLimitPct = acct.max_daily_loss_pct || PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT;
+
   return (
     <div className="space-y-5">
       {/* Hero Control Banner */}
@@ -357,9 +380,37 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                     </>
                   )}
                 </span>
-                {acct.daily_loss_locked && (
-                  <span className="text-[11px] px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 font-semibold">
-                    单日亏损风控锁仓
+                <span
+                  className="text-[11px] font-mono-num px-2 py-0.5 rounded border bg-slate-900/90 border-slate-700 text-slate-200"
+                  title={`相关性风控：同方向最多 ${maxSameSide} 个仓位（多/空独立计数），总仓位不限；多币种同时触发时按信号评分与量比择优开仓`}
+                >
+                  <span className={longCount >= maxSameSide ? 'text-amber-300 font-bold' : 'text-emerald-300 font-semibold'}>
+                    多 {longCount}/{maxSameSide}
+                  </span>
+                  <span className="text-slate-600 mx-1.5">|</span>
+                  <span className={shortCount >= maxSameSide ? 'text-amber-300 font-bold' : 'text-rose-300 font-semibold'}>
+                    空 {shortCount}/{maxSameSide}
+                  </span>
+                </span>
+                {acct.daily_loss_locked ? (
+                  <span
+                    className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/45 font-semibold"
+                    title="当日北京时间 (UTC+8) 已实现净亏损触及熔断线，暂停新开仓（不影响已有持仓止盈/止损），次日 00:00 UTC+8 自动解除"
+                  >
+                    <ShieldAlert className="w-3 h-3" />
+                    <span>单日熔断中 · 次日 00:00 UTC+8 解除</span>
+                  </span>
+                ) : (
+                  <span
+                    className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-slate-900/70 text-slate-300 border border-slate-800"
+                    title={`北京时间 (UTC+8) 单日已实现净亏达到 -${dailyLimitPct}% 自动暂停新开仓`}
+                  >
+                    熔断正常{' '}
+                    <span className={dailyRealizedPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                      {dailyRealizedPct >= 0 ? '+' : ''}
+                      {dailyRealizedPct.toFixed(1)}%
+                    </span>
+                    <span className="text-slate-500"> / -{dailyLimitPct}%</span>
                   </span>
                 )}
               </div>
@@ -510,11 +561,11 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
           </div>
           <div
             className={`text-[11px] font-mono-num mt-0.5 ${
-              acct.daily_pnl_usd >= 0 ? 'text-emerald-400/90' : 'text-rose-400/90'
+              dailyRealizedPct >= 0 ? 'text-emerald-400/90' : 'text-rose-400/90'
             }`}
           >
-            今日 {acct.daily_pnl_pct >= 0 ? '+' : ''}
-            {acct.daily_pnl_pct.toFixed(2)}% (限额 -{acct.max_daily_loss_pct}%)
+            今日已实现 {dailyRealizedPct >= 0 ? '+' : ''}
+            {dailyRealizedPct.toFixed(2)}% (熔断 -{dailyLimitPct}% UTC+8)
           </div>
         </div>
 
@@ -555,7 +606,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
           <div className="flex items-center gap-2">
             <TrendingUp className="w-4 h-4 text-cyan-400" />
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-100">
-              当前模拟持仓表 ({positions.length} / 不限 · 逐仓模式)
+              当前模拟持仓表 ({positions.length} / 不限 · 多 {longCount}/{maxSameSide} | 空 {shortCount}/{maxSameSide})
             </h3>
           </div>
           <span className="text-[11px] text-slate-400">
@@ -951,19 +1002,26 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
               </div>
               <div
                 className="bg-[#090d14] border border-slate-800 rounded-lg p-2"
-                title="已取消最大同时持仓数限制：同一标的最多持有 1 个仓位，每次开仓前严格校验可用保证金防透支"
+                title="同方向并发上限（多/空独立计数，总仓位不限；多币种同向触发时按信号评分与量比择优开仓）"
               >
-                <div className="text-[10px] text-slate-400">最大同时持仓</div>
-                <div className="mt-1 px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 font-mono-num text-emerald-300 font-semibold">
-                  不限
-                </div>
-                <div className="text-[9px] text-slate-500 mt-0.5">单标的≤1仓 · 防透支</div>
-              </div>
-              <div className="bg-[#090d14] border border-slate-800 rounded-lg p-2">
-                <div className="text-[10px] text-slate-400">单日最大亏损%</div>
+                <div className="text-[10px] text-slate-400">同向持仓上限</div>
                 <input
                   type="number"
                   min={1}
+                  max={10}
+                  value={maxSameSideInput}
+                  onChange={(e) => setMaxSameSideInput(e.target.value)}
+                  className="w-full mt-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono-num text-slate-100"
+                />
+              </div>
+              <div
+                className="bg-[#090d14] border border-slate-800 rounded-lg p-2"
+                title="按北京时间 (UTC+8) 统计当日已实现净亏损，触及阈值后暂停新开仓，次日 00:00 自动解除"
+              >
+                <div className="text-[10px] text-slate-400">单日熔断% (UTC+8)</div>
+                <input
+                  type="number"
+                  min={0.5}
                   max={30}
                   step={0.5}
                   value={maxDailyLossInput}

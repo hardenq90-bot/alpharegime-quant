@@ -6,6 +6,8 @@ import {
 import {
   calcBreakevenProtectedPrice,
   createDefaultPaperDoc,
+  PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT,
+  PAPER_MAX_SAME_SIDE_POSITIONS,
   PAPER_TRAILING_PULLBACK_ATR,
   PAPER_TRAILING_PULLBACK_R,
   recomputeAccountDerived,
@@ -202,6 +204,19 @@ export function normalizePaperDoc(
     ? BINANCE_MARKET_SLIPPAGE_RATE
     : Number(accRaw.slippage_rate ?? BINANCE_MARKET_SLIPPAGE_RATE);
 
+  // Seamless non-destructive migration for pre-correlation-risk cloud rows:
+  // defaults max_same_side_positions=3 and upgrades legacy default 5% daily loss cap -> 4% (UTC+8 realized)
+  const isLegacyCorrelationRow = accRaw.max_same_side_positions === undefined;
+  const resolvedMaxSameSide = isLegacyCorrelationRow
+    ? PAPER_MAX_SAME_SIDE_POSITIONS
+    : Math.max(1, Math.min(10, Math.round(Number(accRaw.max_same_side_positions) || PAPER_MAX_SAME_SIDE_POSITIONS)));
+  const rawDailyLimit = Number(accRaw.max_daily_loss_pct);
+  const resolvedDailyLossLimit = isLegacyCorrelationRow
+    ? (!Number.isFinite(rawDailyLimit) || Math.abs(rawDailyLimit - 5) < 1e-6
+        ? PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT
+        : rawDailyLimit)
+    : Math.max(0.5, Math.min(30, Number.isFinite(rawDailyLimit) ? rawDailyLimit : PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT));
+
   const doc: PersistedPaperDoc = {
     version: Number(inner.version) || 1,
     updated_at: updatedMs > 0 ? updatedMs : 0,
@@ -216,9 +231,12 @@ export function normalizePaperDoc(
       slippage_rate: resolvedSlippage,
       total_scans: resolvedScanCount,
       scan_count: resolvedScanCount,
-      // Enforce safety caps on load (total concurrent positions is unlimited: 0 = 不限)
+      // Enforce safety caps on load (total concurrent positions is unlimited: 0 = 不限; same-side <= 3)
       max_position_margin_pct: Math.min(20, Number(accRaw.max_position_margin_pct ?? 20)),
       max_concurrent_positions: 0,
+      max_same_side_positions: resolvedMaxSameSide,
+      max_daily_loss_pct: resolvedDailyLossLimit,
+      daily_loss_locked_at: accRaw.daily_loss_locked_at != null ? Number(accRaw.daily_loss_locked_at) : null,
     },
     positions: Array.isArray(inner.positions)
       ? (inner.positions as PersistedPaperDoc['positions']).map((p) => {

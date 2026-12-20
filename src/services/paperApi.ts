@@ -19,11 +19,24 @@ export interface PaperAccount {
   maintenance_margin_rate: number;
   max_daily_loss_pct: number;
   max_concurrent_positions: number;
+  /** Correlation risk cap: max concurrent positions allowed in the SAME direction (LONG <= 3, SHORT <= 3) */
+  max_same_side_positions?: number;
+  /** Persisted live count of open LONG positions */
+  long_positions_count?: number;
+  /** Persisted live count of open SHORT positions */
+  short_positions_count?: number;
   scan_interval_sec: number;
   auto_enabled: boolean;
+  /** Active trading calendar date in Beijing Time (UTC+8, 'YYYY-MM-DD') */
   daily_date_utc: string;
   daily_start_equity: number;
+  /** Realized net PnL (after fees & slippage) closed on active Beijing Time day (USDT) */
+  daily_realized_pnl_usd?: number;
+  /** Realized net PnL % relative to Beijing 00:00 daily_start_equity */
+  daily_realized_pnl_pct?: number;
   daily_loss_locked: boolean;
+  /** Timestamp (Unix ms) when daily realized loss circuit breaker tripped */
+  daily_loss_locked_at?: number | null;
   last_scan_at: number | null;
   total_scans: number;
   scan_count: number;
@@ -206,6 +219,7 @@ export function updatePaperConfig(
       | 'slippage_rate'
       | 'max_daily_loss_pct'
       | 'max_concurrent_positions'
+      | 'max_same_side_positions'
       | 'scan_interval_sec'
       | 'webhook_enabled'
       | 'webhook_url'

@@ -6,6 +6,7 @@ import {
 } from './indicators.ts';
 import { evaluateRegimeSeries } from './regimeDetector.ts';
 import { evaluateBreakoutMomentumSignal } from './strategies.ts';
+import { toBeijingDateKey } from './dailyPnl.ts';
 import {
   BINANCE_MAKER_FEE_RATE,
   BINANCE_MARKET_SLIPPAGE_RATE,
@@ -38,6 +39,24 @@ export const PAPER_TRAILING_PULLBACK_R = 0.8; // Pullback 0.8R from peak/trough
 export const PAPER_TRAILING_PULLBACK_ATR = 1.5; // Or pullback 1.5 * ATR from peak/trough (tighter of the two)
 export const PAPER_TIME_STOP_HOURS = 12; // Layer 3: auto-exit if held > 12 hours without TP/SL
 export const PAPER_TIME_STOP_MS = PAPER_TIME_STOP_HOURS * 60 * 60 * 1000;
+
+/** Correlation & Daily Circuit Breaker Constants (shared between cloud-runner and frontend paper engine) */
+export const PAPER_MAX_SAME_SIDE_POSITIONS = 3; // Max 3 LONG and max 3 SHORT concurrently (total remains unlimited)
+export const PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT = 4.0; // -4.0% daily realized net loss circuit breaker (Beijing Time UTC+8)
+
+export function calcBeijingDailyRealizedPnl(
+  trades: readonly PaperTrade[],
+  bjDateKey: string
+): number {
+  let sum = 0;
+  for (const t of trades) {
+    if (!Number.isFinite(t.closed_at)) continue;
+    if (toBeijingDateKey(t.closed_at) === bjDateKey) {
+      sum += Number.isFinite(t.net_pnl) ? t.net_pnl : 0;
+    }
+  }
+  return sum;
+}
 
 export function calcBreakevenProtectedPrice(side: 'LONG' | 'SHORT', entryPrice: number): number {
   return side === 'LONG'
@@ -99,8 +118,8 @@ export interface PersistedPaperDoc {
   symbol_cooldown_until?: Record<string, number>;
 }
 
-function utcDateStr(tsMs: number): string {
-  return new Date(tsMs).toISOString().slice(0, 10);
+function beijingDateStr(tsMs: number): string {
+  return toBeijingDateKey(tsMs);
 }
 
 export function calcIsolatedLiquidationPrice(
@@ -169,13 +188,19 @@ export function createDefaultPaperDoc(
     maker_fee_rate: engineConfig.makerFeeRate ?? BINANCE_MAKER_FEE_RATE, // 0.0200% limit order fee (1.5R TP)
     slippage_rate: engineConfig.slippageRate ?? BINANCE_MARKET_SLIPPAGE_RATE, // 0.0300% market order slippage (Maker = 0)
     maintenance_margin_rate: 0.005,
-    max_daily_loss_pct: 5.0,
-    max_concurrent_positions: 0, // 0 = 不限总持仓数量（仅受同标的最多1仓与可用保证金防透支约束）
+    max_daily_loss_pct: PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT, // -4.0% daily realized net loss circuit breaker (UTC+8)
+    max_concurrent_positions: 0, // 0 = 不限总持仓数量（仅受同向≤3、同标的≤1仓与可用保证金防透支约束）
+    max_same_side_positions: PAPER_MAX_SAME_SIDE_POSITIONS, // 同方向最大并发持仓上限（多≤3 / 空≤3）
+    long_positions_count: 0,
+    short_positions_count: 0,
     scan_interval_sec: 10,
     auto_enabled: true,
-    daily_date_utc: utcDateStr(now),
+    daily_date_utc: beijingDateStr(ts || now),
     daily_start_equity: bal,
+    daily_realized_pnl_usd: 0,
+    daily_realized_pnl_pct: 0,
     daily_loss_locked: false,
+    daily_loss_locked_at: null,
     last_scan_at: null,
     total_scans: 0,
     scan_count: 0,
@@ -318,20 +343,36 @@ function appendEquitySnapshot(doc: PersistedPaperDoc, force: boolean, ts: number
   }
 }
 
-export function recomputeAccountDerived(doc: PersistedPaperDoc): PaperAccount {
+export function recomputeAccountDerived(
+  doc: PersistedPaperDoc,
+  refTsMs?: number
+): PaperAccount {
   const used_margin = doc.positions.reduce((s, p) => s + p.isolated_margin, 0);
   const unrealized_pnl = doc.positions.reduce(
     (s, p) => s + calcUnrealized(p.side, p.entry_price, p.mark_price, p.remaining_qty),
     0
   );
+  const long_positions_count = doc.positions.filter((p) => p.side === 'LONG').length;
+  const short_positions_count = doc.positions.filter((p) => p.side === 'SHORT').length;
   const wallet_balance = doc.account.wallet_balance;
   const available_balance = Math.max(0, wallet_balance - used_margin);
   const total_equity = wallet_balance + unrealized_pnl;
   const initial = Math.max(1, doc.account.initial_balance);
   const total_return_pct = ((total_equity - initial) / initial) * 100;
   const dailyStart = doc.account.daily_start_equity || initial;
+  const activeBjDate =
+    refTsMs !== undefined
+      ? beijingDateStr(refTsMs)
+      : doc.account.daily_date_utc || beijingDateStr(Date.now());
+  const daily_realized_pnl_usd = calcBeijingDailyRealizedPnl(doc.trades, activeBjDate);
+  const daily_realized_pnl_pct =
+    dailyStart > 0 ? (daily_realized_pnl_usd / dailyStart) * 100 : 0;
   const daily_pnl_usd = total_equity - dailyStart;
   const daily_pnl_pct = dailyStart > 0 ? (daily_pnl_usd / dailyStart) * 100 : 0;
+  const max_same_side_positions = Math.max(
+    1,
+    Math.round(doc.account.max_same_side_positions ?? PAPER_MAX_SAME_SIDE_POSITIONS)
+  );
 
   // Refresh enriched fields on each open position
   for (const p of doc.positions) {
@@ -354,6 +395,11 @@ export function recomputeAccountDerived(doc: PersistedPaperDoc): PaperAccount {
     total_return_pct,
     daily_pnl_usd,
     daily_pnl_pct,
+    daily_realized_pnl_usd,
+    daily_realized_pnl_pct,
+    long_positions_count,
+    short_positions_count,
+    max_same_side_positions,
   };
   return doc.account;
 }
@@ -443,28 +489,62 @@ export function openPaperPosition(
     return { doc, position: null, error: '该币种已有持仓' };
   }
 
-  // 2. Total concurrent positions limit removed (unlimited total count; guarded strictly by
-  //    single-position-per-symbol above + available margin anti-overdraft check below).
+  // 2. Correlation Risk Guard: Same-direction max concurrent positions cap (default: LONG <= 3, SHORT <= 3; total remains unlimited)
   const stratLabel = formatPaperStrategyLabel(params.originStrategy);
+  const maxSameSide = Math.max(
+    1,
+    Math.round(doc.account.max_same_side_positions ?? PAPER_MAX_SAME_SIDE_POSITIONS)
+  );
+  const currentSideCount = doc.positions.filter((p) => p.side === params.side).length;
+  if (currentSideCount >= maxSameSide) {
+    const sideCn = params.side === 'LONG' ? '做多(LONG)' : '做空(SHORT)';
+    const msg = `触发策略: ${stratLabel} | ${sideCn}同方向持仓已达上限 (${currentSideCount}/${maxSameSide})，已拦截 ${params.symbol} 相关性开仓`;
+    pushAlert(
+      doc,
+      'RISK_SAME_SIDE_CAP',
+      'WARNING',
+      params.symbol,
+      `同向持仓上限拦截：${params.symbol} (${sideCn} ${currentSideCount}/${maxSameSide})`,
+      msg,
+      ts,
+      'RISK_LOCKDOWN'
+    );
+    doc.updated_at = ts;
+    return { doc, position: null, error: msg };
+  }
 
-  // 3. Daily max loss guard (High-Vol entry lockdown removed so breakout acceleration is never blocked)
-  const acct = recomputeAccountDerived(doc);
-  if (acct.daily_loss_locked || acct.daily_pnl_pct <= -acct.max_daily_loss_pct) {
+  // 3. Daily Realized Loss Circuit Breaker (Beijing Time UTC+8, default -4.0% of Beijing 00:00 equity)
+  const todayBj = beijingDateStr(ts);
+  if (doc.account.daily_date_utc !== todayBj) {
+    const prev = recomputeAccountDerived(doc, ts);
+    doc.account.daily_date_utc = todayBj;
+    doc.account.daily_start_equity = prev.total_equity;
+    doc.account.daily_loss_locked = false;
+    doc.account.daily_loss_locked_at = null;
+  }
+  const acct = recomputeAccountDerived(doc, ts);
+  const dailyLimitPct = Math.max(
+    0.5,
+    acct.max_daily_loss_pct || PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT
+  );
+  const dailyRealizedPct = acct.daily_realized_pnl_pct ?? 0;
+  if (acct.daily_loss_locked || dailyRealizedPct <= -dailyLimitPct) {
     if (!acct.daily_loss_locked) {
       doc.account.daily_loss_locked = true;
+      doc.account.daily_loss_locked_at = ts;
       pushAlert(
         doc,
         'RISK_DAILY_LOSS_LOCK',
         'CRITICAL',
         'ACCOUNT',
-        '触发单日最大亏损风控熔断',
-        `当日浮盈亏 ${acct.daily_pnl_pct.toFixed(2)}% 达到 -${acct.max_daily_loss_pct.toFixed(1)}% 上限，已自动停止今日新开仓。`,
+        `触发单日亏损熔断 (-${dailyLimitPct.toFixed(1)}% · UTC+8)`,
+        `北京时间 ${todayBj} 当日已实现净盈亏 ${(acct.daily_realized_pnl_usd ?? 0).toFixed(2)} USDT (${dailyRealizedPct.toFixed(2)}%，基于 0 点净值 $${acct.daily_start_equity.toFixed(2)}) 达到 -${dailyLimitPct.toFixed(1)}% 熔断线，当日暂停开立新仓，次日 00:00 (UTC+8) 自动解除。`,
         ts,
         'RISK_LOCKDOWN'
       );
       doc.updated_at = ts;
     }
-    return { doc, position: null, error: '触发单日最大亏损上限' };
+    return { doc, position: null, error: `触发单日亏损熔断 (-${dailyLimitPct.toFixed(1)}% · UTC+8)` };
   }
 
   if (params.rawPrice <= 0) {
@@ -728,7 +808,15 @@ export function closePaperPosition(
     doc.positions.splice(idx, 1);
   }
 
-  recomputeAccountDerived(doc);
+  const closedTodayBj = beijingDateStr(ts);
+  if (doc.account.daily_date_utc !== closedTodayBj) {
+    const pre = recomputeAccountDerived(doc, ts);
+    doc.account.daily_date_utc = closedTodayBj;
+    doc.account.daily_start_equity = pre.total_equity;
+    doc.account.daily_loss_locked = false;
+    doc.account.daily_loss_locked_at = null;
+  }
+  const afterCloseAcct = recomputeAccountDerived(doc, ts);
   appendEquitySnapshot(doc, true, ts);
 
   const severity = isLiq ? 'CRITICAL' : netPnl >= 0 ? 'SUCCESS' : 'WARNING';
@@ -753,6 +841,27 @@ export function closePaperPosition(
     ts,
     pos.origin_strategy
   );
+
+  // Immediately evaluate Beijing Time (UTC+8) daily realized loss circuit breaker after any close
+  const dailyLimitPct = Math.max(
+    0.5,
+    afterCloseAcct.max_daily_loss_pct || PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT
+  );
+  const realizedPct = afterCloseAcct.daily_realized_pnl_pct ?? 0;
+  if (!doc.account.daily_loss_locked && realizedPct <= -dailyLimitPct) {
+    doc.account.daily_loss_locked = true;
+    doc.account.daily_loss_locked_at = ts;
+    pushAlert(
+      doc,
+      'RISK_DAILY_LOSS_LOCK',
+      'CRITICAL',
+      'ACCOUNT',
+      `触发单日亏损熔断 (-${dailyLimitPct.toFixed(1)}% · UTC+8)`,
+      `北京时间 ${closedTodayBj} 当日已实现净盈亏 ${(afterCloseAcct.daily_realized_pnl_usd ?? 0).toFixed(2)} USDT (${realizedPct.toFixed(2)}%，基于 0 点净值 $${afterCloseAcct.daily_start_equity.toFixed(2)}) 达到 -${dailyLimitPct.toFixed(1)}% 熔断线，今日暂停新开仓（不影响已有持仓止盈/追踪止损/平仓），次日 00:00 (UTC+8) 自动解除。`,
+      ts,
+      'RISK_LOCKDOWN'
+    );
+  }
   doc.updated_at = ts;
   return { doc, trade };
 }
@@ -849,6 +958,7 @@ export function runLocalPaperScanCycle(
   breakevenMoved: number;
   trailingUpdated: number;
   timeStopped: number;
+  sameSideBlocked: number;
   highVolBlocked: number;
   cooldownBlocked: number;
 } {
@@ -862,18 +972,61 @@ export function runLocalPaperScanCycle(
   let breakevenMoved = 0;
   let trailingUpdated = 0;
   let timeStopped = 0;
+  let sameSideBlocked = 0;
   let highVolBlocked = 0;
   let cooldownBlocked = 0;
 
-  // Roll UTC daily tracker
-  const todayUtc = utcDateStr(ts);
-  if (doc.account.daily_date_utc !== todayUtc) {
-    const cur = recomputeAccountDerived(doc);
-    doc.account.daily_date_utc = todayUtc;
+  // Roll Beijing Time (UTC+8) natural day tracker & auto-unlock daily circuit breaker at 00:00 UTC+8
+  const todayBj = beijingDateStr(ts);
+  if (doc.account.daily_date_utc !== todayBj) {
+    const wasLocked = Boolean(doc.account.daily_loss_locked);
+    const cur = recomputeAccountDerived(doc, ts);
+    doc.account.daily_date_utc = todayBj;
     doc.account.daily_start_equity = cur.total_equity;
     doc.account.daily_loss_locked = false;
+    doc.account.daily_loss_locked_at = null;
+    if (wasLocked) {
+      pushAlert(
+        doc,
+        'RISK_DAILY_LOSS_UNLOCK',
+        'INFO',
+        'ACCOUNT',
+        '次日 00:00 (UTC+8) 自动解除单日亏损熔断',
+        `已切换至北京时间新交易日 ${todayBj}，当日 0 点基准净值 $${cur.total_equity.toFixed(2)}，自动恢复新开仓权限。`,
+        ts,
+        'SYSTEM_CONTROL'
+      );
+    }
     mutated = true;
   }
+
+  // Helper: evaluate & latch UTC+8 daily realized loss circuit breaker (never blocks Step 1 open-position management!)
+  const checkAndLatchDailyBreaker = (): void => {
+    const snapAcct = recomputeAccountDerived(doc, ts);
+    const limitPct = Math.max(
+      0.5,
+      snapAcct.max_daily_loss_pct || PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT
+    );
+    if (
+      !doc.account.daily_loss_locked &&
+      (snapAcct.daily_realized_pnl_pct ?? 0) <= -limitPct
+    ) {
+      doc.account.daily_loss_locked = true;
+      doc.account.daily_loss_locked_at = ts;
+      pushAlert(
+        doc,
+        'RISK_DAILY_LOSS_LOCK',
+        'CRITICAL',
+        'ACCOUNT',
+        `触发单日亏损熔断 (-${limitPct.toFixed(1)}% · UTC+8)`,
+        `北京时间 ${todayBj} 当日已实现净盈亏 ${(snapAcct.daily_realized_pnl_usd ?? 0).toFixed(2)} USDT (${(snapAcct.daily_realized_pnl_pct ?? 0).toFixed(2)}%，基于 0 点净值 $${snapAcct.daily_start_equity.toFixed(2)}) 达到 -${limitPct.toFixed(1)}% 熔断线，当日暂停新开仓（不影响已有持仓管理），次日 00:00 (UTC+8) 自动解除。`,
+        ts,
+        'RISK_LOCKDOWN'
+      );
+      mutated = true;
+    }
+  };
+  checkAndLatchDailyBreaker();
 
   const feedMap = new Map<string, MarketFeedInput>();
   const regimeMap = new Map<string, RegimeSnapshot>();
@@ -1248,12 +1401,35 @@ export function runLocalPaperScanCycle(
     }
   }
 
-  // Step 2: Pure Volume Breakout Momentum 24/7 Auto-Entry across all symbols
-  // - Always executes Breakout Momentum (15m default; 1.5R close 40% + BE + 2.0xATR trailing)
-  // - High-Volatility entry lockdown & 1.0xATR stop tightening are REMOVED (never chokes breakout surges)
-  // - Bollinger+RSI Mean Reversion & Extreme Funding Reversal remain strictly OFF
+  // Post-Step-1 Beijing Time (UTC+8) Realized Daily Loss Circuit Breaker check
+  // (Step 1 above ALWAYS runs for open positions even during circuit breaker so TP/trailing/SL/TIME_STOP are never impaired!)
+  checkAndLatchDailyBreaker();
+
+  // Step 2: Pure Volume Breakout Momentum Auto-Entry with Correlation Risk Controls:
+  // - Suspended completely if daily realized loss circuit breaker (`daily_loss_locked`) is active (resets at 00:00 UTC+8)
+  // - Collects all signals first, then ranks per direction (LONG / SHORT) by signal strength score & volume ratio descending
+  // - Caps each direction independently at `max_same_side_positions` (default 3 LONG / 3 SHORT; total unlimited, 1 per symbol)
   const sigBarMs = getSignalBarDurationMs(cfg.signalTimeframe);
-  if (autoEnabled) {
+  if (autoEnabled && !doc.account.daily_loss_locked) {
+    const maxSameSide = Math.max(
+      1,
+      Math.round(doc.account.max_same_side_positions ?? PAPER_MAX_SAME_SIDE_POSITIONS)
+    );
+
+    interface RankedCandidate {
+      symbol: string;
+      sig: SignalCandidate;
+      regSnap: RegimeSnapshot;
+      feed: MarketFeedInput;
+      volumeRatio: number;
+      score: number;
+    }
+
+    const candidatesBySide: Record<'LONG' | 'SHORT', RankedCandidate[]> = {
+      LONG: [],
+      SHORT: [],
+    };
+
     for (const [sym, regSnap] of regimeMap.entries()) {
       if (doc.positions.some((p) => p.symbol === sym)) continue;
 
@@ -1292,24 +1468,107 @@ export function runLocalPaperScanCycle(
         continue;
       }
 
-      const openRes = openPaperPosition(doc, {
+      const volumeRatio = sig.volumeRatio ?? microEntry.cur.volumeRatio ?? 0;
+      const score = sig.signalScore ?? Number((volumeRatio * 10).toFixed(2));
+      candidatesBySide[sig.side].push({
         symbol: sym,
-        side: sig.side,
-        rawPrice: feed.markPrice,
-        stopLoss: sig.stopLoss,
-        takeProfit: sig.takeProfit,
-        originStrategy: sig.strategy,
-        entryRegime: regSnap.regime,
-        sizeMultiplier: sig.sizeMultiplier,
-        reason: sig.reason,
-        timestampMs: ts,
+        sig,
+        regSnap,
+        feed,
+        volumeRatio,
+        score,
       });
-      doc = openRes.doc;
-      if (openRes.position) {
-        opened++;
+    }
+
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const sideCandidates = candidatesBySide[side];
+      if (sideCandidates.length === 0) continue;
+
+      // Rank candidates from strongest to weakest (signalScore desc, then volumeRatio desc)
+      sideCandidates.sort(
+        (a, b) =>
+          b.score - a.score ||
+          b.volumeRatio - a.volumeRatio ||
+          a.symbol.localeCompare(b.symbol)
+      );
+
+      const openOnSide = doc.positions.filter((p) => p.side === side).length;
+      const remainingSlots = Math.max(0, maxSameSide - openOnSide);
+
+      if (remainingSlots <= 0) {
+        sameSideBlocked += sideCandidates.length;
+        const sideCn = side === 'LONG' ? '做多(LONG)' : '做空(SHORT)';
+        const syms = sideCandidates
+          .map((c) => `${c.symbol}(${c.volumeRatio.toFixed(1)}×)`)
+          .join(', ');
+        if (!hasRecentAlert(doc, 'RISK_SAME_SIDE_CAP', side, ts, sigBarMs)) {
+          pushAlert(
+            doc,
+            'RISK_SAME_SIDE_CAP',
+            'WARNING',
+            side,
+            `同向持仓上限拦截：${sideCn} 已满 (${openOnSide}/${maxSameSide})`,
+            `触发策略: 相关性风控 | 当前${sideCn}持仓已达上限 ${openOnSide}/${maxSameSide}，已拦截 ${sideCandidates.length} 个同向信号: ${syms}`,
+            ts,
+            'RISK_LOCKDOWN'
+          );
+          mutated = true;
+        }
+        continue;
+      }
+
+      let filledThisSide = 0;
+      const chosenList: RankedCandidate[] = [];
+      const skippedWeak: RankedCandidate[] = [];
+
+      for (const cand of sideCandidates) {
+        if (filledThisSide >= remainingSlots) {
+          skippedWeak.push(cand);
+          continue;
+        }
+        const openRes = openPaperPosition(doc, {
+          symbol: cand.symbol,
+          side: cand.sig.side,
+          rawPrice: cand.feed.markPrice,
+          stopLoss: cand.sig.stopLoss,
+          takeProfit: cand.sig.takeProfit,
+          originStrategy: cand.sig.strategy,
+          entryRegime: cand.regSnap.regime,
+          sizeMultiplier: cand.sig.sizeMultiplier,
+          reason: `${cand.sig.reason} [择优评分 ${cand.score.toFixed(1)}]`,
+          timestampMs: ts,
+        });
+        doc = openRes.doc;
+        if (openRes.position) {
+          opened++;
+          filledThisSide++;
+          chosenList.push(cand);
+          mutated = true;
+        } else if (openRes.error && (openRes.error.includes('上限') || openRes.error.includes('保证金不足') || openRes.error.includes('熔断'))) {
+          mutated = true;
+        }
+      }
+
+      if (skippedWeak.length > 0) {
+        sameSideBlocked += skippedWeak.length;
+        const sideCn = side === 'LONG' ? '做多(LONG)' : '做空(SHORT)';
+        const chosenText = chosenList
+          .map((c) => `${c.symbol}(${c.volumeRatio.toFixed(1)}×/分${c.score.toFixed(1)})`)
+          .join(', ');
+        const skippedText = skippedWeak
+          .map((c) => `${c.symbol}(${c.volumeRatio.toFixed(1)}×/分${c.score.toFixed(1)})`)
+          .join(', ');
+        pushAlert(
+          doc,
+          'RISK_SAME_SIDE_RANK_SKIP',
+          'INFO',
+          side,
+          `同向择优排序：${sideCn} 优先开仓 ${chosenList.length} 个，跳过 ${skippedWeak.length} 个弱信号`,
+          `触发策略: 相关性择优风控 | ${sideCn}持仓 ${openOnSide + filledThisSide}/${maxSameSide} | 已择优开仓: ${chosenText || '无'} | 已跳过较弱跟风信号: ${skippedText}`,
+          ts,
+          'RISK_LOCKDOWN'
+        );
         mutated = true;
-      } else if (openRes.error && (openRes.error.includes('上限') || openRes.error.includes('保证金不足'))) {
-        mutated = true; // Blocked alert persisted
       }
     }
   }
@@ -1319,14 +1578,16 @@ export function runLocalPaperScanCycle(
   doc.account.last_scan_at = ts;
   doc.account.total_scans = nextScanCount;
   doc.account.scan_count = nextScanCount;
-  recomputeAccountDerived(doc);
+  recomputeAccountDerived(doc, ts);
   appendEquitySnapshot(doc, mutated, ts);
   const tfLabel = cfg.signalTimeframe || '15m';
   const protectParts: string[] = [];
   if (breakevenMoved > 0) protectParts.push(`1R保本 ${breakevenMoved}`);
   if (trailingUpdated > 0) protectParts.push(`追踪上移 ${trailingUpdated}`);
   if (timeStopped > 0) protectParts.push(`TIME_STOP ${timeStopped}`);
+  if (sameSideBlocked > 0) protectParts.push(`同向拦截 ${sameSideBlocked}`);
   if (cooldownBlocked > 0) protectParts.push(`冷却拦截 ${cooldownBlocked}`);
+  if (doc.account.daily_loss_locked) protectParts.push('单日熔断中');
   doc.last_scan_summary = `纯放量突破动量(${tfLabel}) | 扫描 ${regimeMap.size} 标的 | 新开 ${opened} | 1.5R减仓 ${partialClosed} | 平仓 ${closed}${protectParts.length > 0 ? ` | ${protectParts.join(' · ')}` : ''}`;
   if (mutated) {
     doc.updated_at = ts;
@@ -1341,6 +1602,7 @@ export function runLocalPaperScanCycle(
     breakevenMoved,
     trailingUpdated,
     timeStopped,
+    sameSideBlocked,
     highVolBlocked,
     cooldownBlocked,
   };

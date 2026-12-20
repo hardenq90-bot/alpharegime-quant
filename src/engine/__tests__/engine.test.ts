@@ -639,10 +639,12 @@ test('CSV/JSON Custom Importer & Exporter + Grid Optimizer', () => {
   assert.ok(csvOut.startsWith('trade_id,symbol,side,strategy,'));
 });
 
-test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, unlimited total positions (1-per-symbol + anti-overdraft), 1.5R partial & exact conservation', () => {
+test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, 3-per-side correlation cap (unlimited total), 1.5R partial & exact conservation', () => {
   let doc = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, 'test-client');
-  assert.equal(doc.account.max_concurrent_positions, 0, 'Default max_concurrent_positions must be 0 (unlimited)');
-  // Use slightly smaller risk_per_trade_pct so 6+ symbols fit cleanly inside 10,000 USDT margin pool
+  assert.equal(doc.account.max_concurrent_positions, 0, 'Default max_concurrent_positions must be 0 (unlimited total)');
+  assert.equal(doc.account.max_same_side_positions, 3, 'Default max_same_side_positions must be 3');
+  assert.equal(doc.account.max_daily_loss_pct, 4.0, 'Default max_daily_loss_pct must be 4.0% (UTC+8 realized)');
+  // Use slightly smaller risk_per_trade_pct so 6 symbols (3 LONG + 3 SHORT) fit cleanly inside 10,000 USDT margin pool
   doc.account.risk_per_trade_pct = 0.8;
 
   const specs: Array<[string, 'LONG' | 'SHORT', number, number, string, 'TRENDING' | 'RANGING' | 'EXTREME_SENTIMENT', number]> = [
@@ -651,9 +653,8 @@ test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, unlimite
     ['SOLUSDT', 'LONG', 60, 58.8, 'BREAKOUT_MOMENTUM', 'TRENDING', 1.0],
     ['BNBUSDT', 'SHORT', 450, 458, 'BOLLINGER_RSI_MEAN_REVERSION', 'RANGING', 1.0],
     ['DOGEUSDT', 'SHORT', 0.048, 0.049, 'EXTREME_FUNDING_REVERSAL', 'EXTREME_SENTIMENT', 0.5],
-    // 6th & 7th distinct symbols MUST open freely now that the <=5 total cap is removed!
+    // 6th distinct symbol (3rd LONG) MUST open freely (3 LONG + 3 SHORT = 6 total, no <=5 total cap!)
     ['XRPUSDT', 'LONG', 0.77, 0.75, 'BREAKOUT_MOMENTUM', 'TRENDING', 1.0],
-    ['AVAXUSDT', 'LONG', 30, 29.1, 'BREAKOUT_MOMENTUM', 'TRENDING', 1.0],
   ];
 
   for (const [symbol, side, rawPrice, stopLoss, originStrategy, entryRegime, sizeMultiplier] of specs) {
@@ -676,7 +677,22 @@ test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, unlimite
     }
     doc = res.doc;
   }
-  assert.equal(doc.positions.length, 7, 'Should hold 7 concurrent positions across distinct symbols with no <=5 cap');
+  assert.equal(doc.positions.length, 6, 'Should hold 6 concurrent positions (3 LONG + 3 SHORT) with unlimited total cap');
+  assert.equal(doc.account.long_positions_count, 3);
+  assert.equal(doc.account.short_positions_count, 3);
+
+  // Guardrail 0: 4th same-direction (LONG) position MUST be blocked at 3/3
+  const sameSideBlocked = openPaperPosition(doc, {
+    symbol: 'AVAXUSDT',
+    side: 'LONG',
+    rawPrice: 30,
+    stopLoss: 29.1,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+  });
+  assert.equal(sameSideBlocked.position, null, '4th LONG must be blocked by 3-per-side correlation cap');
+  assert.ok((sameSideBlocked.error ?? '').includes('3/3'));
 
   // Guardrail 1: Duplicate same symbol MUST still be strictly blocked (max 1 open position per symbol)
   const dupBlocked = openPaperPosition(doc, {
@@ -714,15 +730,15 @@ test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, unlimite
   // Guardrail 2: Strict available-margin anti-overdraft check MUST reject when margin is exhausted
   let tightDoc = createDefaultPaperDoc(10000, DEFAULT_ENGINE_CONFIG, 'overdraft-test');
   tightDoc.account.risk_per_trade_pct = 5.0; // Hits 20% single-position margin cap (~$2,000 each)
-  for (const [sym, px, sl] of [
-    ['BTCUSDT', 46000, 45540],
-    ['ETHUSDT', 1420, 1405],
-    ['SOLUSDT', 60, 59.4],
-    ['BNBUSDT', 450, 445.5],
+  for (const [sym, side, px, sl] of [
+    ['BTCUSDT', 'LONG', 46000, 45540],
+    ['ETHUSDT', 'SHORT', 1420, 1435],
+    ['SOLUSDT', 'LONG', 60, 59.4],
+    ['BNBUSDT', 'SHORT', 450, 454.5],
   ] as const) {
     const r = openPaperPosition(tightDoc, {
       symbol: sym,
-      side: 'LONG',
+      side,
       rawPrice: px,
       stopLoss: sl,
       takeProfit: null,
@@ -732,6 +748,7 @@ test('Pure-Frontend Paper Engine: shared 10,000 USDT pool, 20%/10% cap, unlimite
     assert.equal(r.error, null);
     tightDoc = r.doc;
   }
+  // 2 LONG + 2 SHORT currently open ($8,000 used), 3rd LONG needs ~$2,000 + fee > remaining available -> rejected by margin!
   const overdraftBlocked = openPaperPosition(tightDoc, {
     symbol: 'AVAXUSDT',
     side: 'LONG',
@@ -2321,4 +2338,218 @@ test('Daily PnL Aggregator: Beijing Time (UTC+8) natural day grouping, net PnL a
   }
   const resp = buildPaperStateResponse(bigDoc);
   assert.equal(resp.trades.length, 150, 'buildPaperStateResponse must preserve all synced cloud trades for 30-day Daily PnL');
+});
+
+test('Correlation Risk Controls: Same-Side Cap (3/3), Signal Ranking Priority & Beijing Time (UTC+8) -4% Daily Circuit Breaker', () => {
+  const cfg: EngineConfig = { ...DEFAULT_ENGINE_CONFIG };
+  // Anchor on 2026-12-20 14:00:00 UTC+8 (= 2026-12-20 06:00:00 UTC)
+  const scanTs = Date.UTC(2026, 11, 20, 6, 0, 0);
+  const baseTs = scanTs - 80 * 15 * 60 * 1000;
+
+  const makeBreakoutFeed = (symbol: string, side: 'LONG' | 'SHORT', volMult: number) => {
+    const candles15m: Candle[] = [];
+    for (let i = 0; i < 80; i++) {
+      const p = 100 + (i % 2 === 0 ? 0.1 : -0.1);
+      candles15m.push({
+        timestamp: baseTs + i * 15 * 60 * 1000,
+        open: p,
+        high: p + 0.3,
+        low: p - 0.3,
+        close: p,
+        volume: 500,
+        fundingRate: 0.0001,
+        openInterest: 1e9,
+      });
+    }
+    const lastCandle: Candle =
+      side === 'LONG'
+        ? {
+            timestamp: scanTs,
+            open: 100.2,
+            high: 103.5,
+            low: 100.1,
+            close: 103.0,
+            volume: 500 * volMult,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          }
+        : {
+            timestamp: scanTs,
+            open: 99.8,
+            high: 99.9,
+            low: 96.5,
+            close: 97.0,
+            volume: 500 * volMult,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          };
+    candles15m.push(lastCandle);
+
+    const macro =
+      side === 'LONG'
+        ? makeMacroIndicator({ adx14: 28, ema20: 104, ema50: 101, ema60: 100, emaSpreadPct: 0.03, close: 103 })
+        : makeMacroIndicator({ adx14: 28, ema20: 96, ema50: 99, ema60: 100, emaSpreadPct: -0.03, close: 97 });
+    const regSnap = evaluateRegimeBar(symbol, '1H', macro, createInitialRegimeState(), cfg);
+    return {
+      symbol,
+      markPrice: lastCandle.close,
+      candles15m,
+      activeRegime: regSnap,
+    };
+  };
+
+  // --- 1. Signal Priority Ranking + Same-Side Cap (3 LONG / 3 SHORT) ---
+  // Pre-hold 1 LONG (BTCUSDT), leaving strictly 2 LONG slots (1/3 -> 3/3) and 3 SHORT slots (0/3).
+  let rankDoc = createDefaultPaperDoc(10000, cfg, 'rank-test', scanTs - 3600_000);
+  rankDoc.account.risk_per_trade_pct = 0.8;
+  const preBtc = openPaperPosition(rankDoc, {
+    symbol: 'BTCUSDT',
+    side: 'LONG',
+    rawPrice: 100,
+    stopLoss: 98,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: scanTs - 3600_000,
+  });
+  assert.ok(preBtc.position);
+  rankDoc = preBtc.doc;
+
+  // Trigger 5 LONG signals simultaneously with unsorted volume ratios + 1 SHORT signal (DOGEUSDT)
+  const multiFeeds = [
+    makeBreakoutFeed('ETHUSDT', 'LONG', 2.1),
+    makeBreakoutFeed('SOLUSDT', 'LONG', 4.8), // #1 strongest LONG
+    makeBreakoutFeed('BNBUSDT', 'LONG', 2.6),
+    makeBreakoutFeed('AVAXUSDT', 'LONG', 3.9), // #2 strongest LONG
+    makeBreakoutFeed('LINKUSDT', 'LONG', 1.95),
+    makeBreakoutFeed('DOGEUSDT', 'SHORT', 2.4), // Opposite direction -> must open freely!
+  ];
+
+  const rankScan = runLocalPaperScanCycle(rankDoc, multiFeeds, cfg, scanTs);
+  assert.equal(rankScan.opened, 3, 'Should open ONLY top 2 LONGs + 1 SHORT (3 total)');
+  assert.equal(rankScan.sameSideBlocked, 3, 'Should skip the 3 weaker LONG follower signals');
+  const openLongSyms = rankScan.doc.positions.filter((p) => p.side === 'LONG').map((p) => p.symbol).sort();
+  const openShortSyms = rankScan.doc.positions.filter((p) => p.side === 'SHORT').map((p) => p.symbol);
+  assert.deepEqual(
+    openLongSyms,
+    ['AVAXUSDT', 'BTCUSDT', 'SOLUSDT'],
+    `Must pick ONLY strongest SOLUSDT(4.8x) & AVAXUSDT(3.9x) alongside existing BTCUSDT, got ${openLongSyms.join(',')}`
+  );
+  assert.deepEqual(openShortSyms, ['DOGEUSDT'], 'Opposite SHORT direction must not be blocked by LONG 3/3 cap');
+  assert.equal(rankScan.doc.account.long_positions_count, 3);
+  assert.equal(rankScan.doc.account.short_positions_count, 1);
+  assert.ok(rankScan.doc.alerts.some((a) => a.event_type === 'RISK_SAME_SIDE_RANK_SKIP'));
+
+  // --- 2. Beijing Time (UTC+8) -4% Daily Realized Loss Circuit Breaker + Next-Day 00:00 UTC+8 Auto-Unlock ---
+  let cbDoc = createDefaultPaperDoc(10000, cfg, 'cb-test', scanTs);
+  assert.equal(cbDoc.account.daily_date_utc, '2026-12-20');
+  assert.equal(cbDoc.account.max_daily_loss_pct, 4.0);
+
+  // Seed one open LONG position (ETHUSDT) to confirm circuit breaker NEVER blocks managing open positions!
+  const keepOpen = openPaperPosition(cbDoc, {
+    symbol: 'ETHUSDT',
+    side: 'LONG',
+    rawPrice: 100,
+    stopLoss: 98,
+    takeProfit: null,
+    originStrategy: 'BREAKOUT_MOMENTUM',
+    entryRegime: 'TRENDING',
+    timestampMs: scanTs,
+  });
+  assert.ok(keepOpen.position);
+  cbDoc = keepOpen.doc;
+
+  // Inject realized net losses on 2026-12-20 UTC+8 totaling -$420 (-4.2% of $10,000 00:00 equity)
+  const bjDec20Noon = Date.UTC(2026, 11, 20, 4, 0, 0); // 2026-12-20 12:00 UTC+8
+  cbDoc.trades.unshift({
+    id: 'TRD-LOSS-CB',
+    position_id: 'POS-OLD',
+    symbol: 'XRPUSDT',
+    side: 'LONG',
+    leverage: 5,
+    strategy: 'BREAKOUT_MOMENTUM',
+    entry_regime: 'TRENDING',
+    exit_regime: 'TRENDING',
+    opened_at: bjDec20Noon - 1800_000,
+    closed_at: bjDec20Noon,
+    entry_price: 100,
+    exit_price: 96,
+    qty: 100,
+    notional: 9600,
+    margin_released: 2000,
+    fee: 10,
+    slippage: 10,
+    gross_pnl: -400,
+    net_pnl: -420, // -4.2% realized net loss!
+    roe_pct: -21,
+    r_multiple: -2.1,
+    close_reason: '触发初始止损',
+    is_partial: false,
+  });
+
+  // Scan at 2026-12-20 23:55 UTC+8 (= 2026-12-20 15:55 UTC):
+  // - Must trip daily_loss_locked === true
+  // - Must BLOCK new SOLUSDT LONG breakout entry
+  // - Must STILL execute 1.5R partial TP on existing open ETHUSDT position!
+  const bjDec20Late = Date.UTC(2026, 11, 20, 15, 55, 0); // 2026-12-20 23:55 UTC+8
+  const ethPos = cbDoc.positions[0];
+  const ethTp15R = ethPos.entry_price + 1.5 * ethPos.initial_risk_r;
+  const ethFlat15m = makeBreakoutFeed('ETHUSDT', 'LONG', 1.0).candles15m;
+  const solBreakoutFeed = makeBreakoutFeed('SOLUSDT', 'LONG', 4.5);
+
+  const scanLocked = runLocalPaperScanCycle(
+    cbDoc,
+    [
+      {
+        symbol: 'ETHUSDT',
+        markPrice: ethTp15R + 0.2,
+        candles15m: ethFlat15m,
+        candles5m: [
+          {
+            timestamp: bjDec20Late - 60_000,
+            open: ethPos.entry_price,
+            high: ethTp15R + 0.5,
+            low: ethPos.entry_price,
+            close: ethTp15R + 0.2,
+            volume: 800,
+            fundingRate: 0.0001,
+            openInterest: 1e9,
+          },
+        ],
+        activeRegime: solBreakoutFeed.activeRegime,
+      },
+      solBreakoutFeed,
+    ],
+    cfg,
+    bjDec20Late
+  );
+  assert.equal(scanLocked.doc.account.daily_loss_locked, true, 'Realized -4.2% loss on UTC+8 day must trigger circuit breaker');
+  assert.equal(scanLocked.opened, 0, 'Circuit breaker must block all new entries for the rest of the UTC+8 day');
+  assert.equal(scanLocked.partialClosed, 1, 'Circuit breaker must NOT block TP/trailing/SL on existing open positions');
+  assert.ok(scanLocked.doc.alerts.some((a) => a.event_type === 'RISK_DAILY_LOSS_LOCK'));
+
+  // Scan 10 minutes later at 2026-12-21 00:05 UTC+8 (= 2026-12-20 16:05 UTC):
+  // - Crossing Beijing midnight MUST auto-unlock circuit breaker & allow SOLUSDT breakout to open!
+  const bjDec21Early = Date.UTC(2026, 11, 20, 16, 5, 0); // 2026-12-21 00:05 UTC+8
+  const scanUnlocked = runLocalPaperScanCycle(
+    scanLocked.doc,
+    [solBreakoutFeed],
+    cfg,
+    bjDec21Early
+  );
+  assert.equal(scanUnlocked.doc.account.daily_date_utc, '2026-12-21');
+  assert.equal(scanUnlocked.doc.account.daily_loss_locked, false, 'Circuit breaker must auto-unlock at 00:00 UTC+8 next day');
+  assert.equal(scanUnlocked.opened, 1, 'New entry must resume immediately after 00:00 UTC+8 unlock');
+  assert.ok(scanUnlocked.doc.alerts.some((a) => a.event_type === 'RISK_DAILY_LOSS_UNLOCK'));
+
+  // --- 3. Non-destructive Supabase legacy migration upgrades max_same_side_positions=3 & 5% -> 4% ---
+  const legacyCloud = structuredClone(scanUnlocked.doc) as unknown as Record<string, unknown>;
+  const legacyAcct = legacyCloud.account as Record<string, unknown>;
+  delete legacyAcct.max_same_side_positions;
+  legacyAcct.max_daily_loss_pct = 5;
+  const migrated = normalizePaperDoc(legacyCloud, 'migrate-corr');
+  assert.ok(migrated);
+  assert.equal(migrated.account.max_same_side_positions, 3);
+  assert.equal(migrated.account.max_daily_loss_pct, 4.0);
+  assert.equal(migrated.account.long_positions_count, migrated.positions.filter((p) => p.side === 'LONG').length);
 });

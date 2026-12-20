@@ -22,6 +22,8 @@ import {
   createDefaultPaperDoc,
   PAPER_BREAKEVEN_FEE_BUFFER_PCT,
   PAPER_BREAKEVEN_TRIGGER_R,
+  PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT,
+  PAPER_MAX_SAME_SIDE_POSITIONS,
   PAPER_TIME_STOP_HOURS,
   PAPER_TRAILING_PULLBACK_ATR,
   PAPER_TRAILING_PULLBACK_R,
@@ -226,12 +228,29 @@ async function main(): Promise<void> {
   const activeCfg = { ...DEFAULT_ENGINE_CONFIG, ...finalDoc.engine_config };
   const elapsedMs = Date.now() - startedAt;
 
-  // Explicitly log any TIME_STOP or 1.0R breakeven events emitted during this cloud cycle
+  // Explicitly log any TIME_STOP, 1.0R breakeven, circuit-breaker, or same-side ranking events emitted during this cloud cycle
   for (const al of newAlerts) {
-    if (al.event_type === 'TIME_STOP' || al.event_type === 'PROFIT_PROTECT_BREAKEVEN') {
+    if (
+      al.event_type === 'TIME_STOP' ||
+      al.event_type === 'PROFIT_PROTECT_BREAKEVEN' ||
+      al.event_type === 'RISK_DAILY_LOSS_LOCK' ||
+      al.event_type === 'RISK_DAILY_LOSS_UNLOCK' ||
+      al.event_type === 'RISK_SAME_SIDE_CAP' ||
+      al.event_type === 'RISK_SAME_SIDE_RANK_SKIP'
+    ) {
       console.log(`  [${al.event_type}] ${al.symbol} | ${al.title} — ${al.message}`);
     }
   }
+
+  const maxSameSide = a.max_same_side_positions ?? PAPER_MAX_SAME_SIDE_POSITIONS;
+  const longCount = a.long_positions_count ?? finalState.positions.filter((p) => p.side === 'LONG').length;
+  const shortCount = a.short_positions_count ?? finalState.positions.filter((p) => p.side === 'SHORT').length;
+  const dailyRealizedUsd = a.daily_realized_pnl_usd ?? 0;
+  const dailyRealizedPct = a.daily_realized_pnl_pct ?? 0;
+  const dailyLimitPct = a.max_daily_loss_pct || PAPER_DAILY_REALIZED_LOSS_LIMIT_PCT;
+  const breakerLabel = a.daily_loss_locked
+    ? `熔断中 (今日已实现 ${dailyRealizedPct.toFixed(2)}% <= -${dailyLimitPct.toFixed(1)}% · 次日00:00 UTC+8解除)`
+    : `正常 (今日已实现 ${dailyRealizedUsd >= 0 ? '+' : ''}$${dailyRealizedUsd.toFixed(2)} / ${dailyRealizedPct >= 0 ? '+' : ''}${dailyRealizedPct.toFixed(2)}%, 熔断线 -${dailyLimitPct.toFixed(1)}% UTC+8)`;
 
   const posProtectionSummary =
     finalState.positions.length > 0
@@ -254,6 +273,7 @@ async function main(): Promise<void> {
     `[Step 3-5] Synced to Supabase successfully in ${elapsedMs}ms!\n` +
       `  Strategy Mode    : 纯放量突破动量（${activeCfg.signalTimeframe || '15m'} · 三层利润保护）\n` +
       `  Profit Protect   : ${PAPER_BREAKEVEN_TRIGGER_R.toFixed(1)}R推保本(+${(PAPER_BREAKEVEN_FEE_BUFFER_PCT * 100).toFixed(2)}%) | ${PAPER_TRAILING_TRIGGER_R.toFixed(1)}R追踪(${PAPER_TRAILING_PULLBACK_R}R/${PAPER_TRAILING_PULLBACK_ATR}×ATR) | ${PAPER_TIME_STOP_HOURS}h TIME_STOP\n` +
+      `  Correlation Risk : 多 ${longCount}/${maxSameSide} | 空 ${shortCount}/${maxSameSide} (总持仓不限 · 信号按评分/量比择优) | 单日熔断: ${breakerLabel}\n` +
       `  Fee / Slippage   : Maker ${((a.maker_fee_rate ?? 0.0002) * 100).toFixed(2)}% (止盈/1.5R限价0滑点) / Taker ${(a.taker_fee_rate * 100).toFixed(2)}% (市价/止损滑点 ${(a.slippage_rate * 100).toFixed(2)}%)\n` +
       `  Wick Matching    : 5m K线高低点插针撮合=ON (${synced5mCount}/${feeds.length} 标的) · 同K线双触优先止损\n` +
       `  Guard Profile    : 高危锁仓=OFF, 高危1.0×ATR收紧=OFF, 布林带回归=OFF, 极端反转=OFF, 止损冷却=${activeCfg.stopLossCooldownBars ?? 3}bars\n` +
@@ -261,10 +281,10 @@ async function main(): Promise<void> {
       `  Total Equity     : $${a.total_equity.toFixed(2)} (${a.total_return_pct >= 0 ? '+' : ''}${a.total_return_pct.toFixed(2)}%)\n` +
       `  Wallet Balance   : $${a.wallet_balance.toFixed(2)}\n` +
       `  Used / Available : $${a.used_margin.toFixed(2)} / $${a.available_balance.toFixed(2)} (diff=$${Math.abs(a.used_margin + a.available_balance - a.wallet_balance).toFixed(6)})\n` +
-      `  Open Positions   : ${finalState.positions.length} / 不限 (${posProtectionSummary})\n` +
+      `  Open Positions   : ${finalState.positions.length} / 不限 [多 ${longCount}/${maxSameSide} | 空 ${shortCount}/${maxSameSide}] (${posProtectionSummary})\n` +
       `  Scan Count       : ${run.prevScanCount} -> ${run.nextScanCount} (persisted to Supabase)\n` +
       `  Trades Executed  : opened=${run.cycle.opened}, partial_1.5R=${run.cycle.partialClosed}, closed=${run.cycle.closed}, breakeven_1R=${run.cycle.breakevenMoved}, trailing_upd=${run.cycle.trailingUpdated}, TIME_STOP=${run.cycle.timeStopped}, total_history=${finalState.stats.total_trades}\n` +
-      `  Cooldown Blocks  : cooldown_blocked=${run.cycle.cooldownBlocked}\n` +
+      `  Risk Blocks      : same_side_blocked=${run.cycle.sameSideBlocked}, cooldown_blocked=${run.cycle.cooldownBlocked}, daily_loss_locked=${a.daily_loss_locked}\n` +
       `  Updated At (UTC) : ${new Date(finalDoc.updated_at).toISOString()}`
   );
 }

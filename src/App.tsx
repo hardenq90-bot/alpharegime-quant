@@ -650,6 +650,12 @@ export default function App() {
           if (safePatch.max_concurrent_positions !== undefined) {
             safePatch.max_concurrent_positions = 0; // Total concurrent positions is unlimited
           }
+          if (safePatch.max_same_side_positions !== undefined) {
+            safePatch.max_same_side_positions = Math.max(
+              1,
+              Math.min(10, Math.round(safePatch.max_same_side_positions))
+            );
+          }
           const nextAcct: PaperAccount = { ...cur.account, ...safePatch };
           let nextSnapshots = cur.equity_snapshots;
           if (
@@ -713,6 +719,7 @@ export default function App() {
             risk_per_trade_pct: cur.account.risk_per_trade_pct,
             max_position_margin_pct: Math.min(20, cur.account.max_position_margin_pct),
             max_concurrent_positions: 0,
+            max_same_side_positions: cur.account.max_same_side_positions ?? 3,
             max_daily_loss_pct: cur.account.max_daily_loss_pct,
             taker_fee_rate: cur.account.taker_fee_rate,
             maker_fee_rate: cur.account.maker_fee_rate,

@@ -40,6 +40,7 @@ export function evaluateBreakoutMomentumSignal(
 
   const tfLabel = config.signalTimeframe || '15m';
   const stopDist = Math.max(micro.atr14 * config.breakoutInitialStopAtr, micro.close * 0.004);
+  const emaSpreadScore = Math.min(2.0, Math.abs(macro.emaSpreadPct || 0) * 100);
 
   if (dir === 'BULL') {
     const brokeResistance =
@@ -47,6 +48,10 @@ export function evaluateBreakoutMomentumSignal(
       micro.close > micro.open &&
       micro.close > micro.ema20;
     if (brokeResistance) {
+      const breakoutExtAtr = Math.max(0, (micro.close - micro.prevHigh20) / micro.atr14);
+      const signalScore = Number(
+        (micro.volumeRatio * 10 + Math.min(3.0, breakoutExtAtr) * 3 + emaSpreadScore).toFixed(2)
+      );
       return {
         side: 'LONG',
         strategy: 'BREAKOUT_MOMENTUM',
@@ -54,6 +59,8 @@ export function evaluateBreakoutMomentumSignal(
         stopLoss: micro.close - stopDist,
         takeProfit: null, // Dynamic partial TP + 2.0x ATR trailing, no rigid fixed TP
         sizeMultiplier: 1.0,
+        volumeRatio: micro.volumeRatio,
+        signalScore,
         reason: `${tfLabel}放量突破前${config.breakoutLookbackBars}根高点 (${micro.prevHigh20.toFixed(2)})，量比 ${micro.volumeRatio.toFixed(2)}× ≥ ${config.breakoutVolumeMult}×，大周期 EMA20>EMA50 顺势做多`,
       };
     }
@@ -63,6 +70,10 @@ export function evaluateBreakoutMomentumSignal(
       micro.close < micro.open &&
       micro.close < micro.ema20;
     if (brokeSupport) {
+      const breakoutExtAtr = Math.max(0, (micro.prevLow20 - micro.close) / micro.atr14);
+      const signalScore = Number(
+        (micro.volumeRatio * 10 + Math.min(3.0, breakoutExtAtr) * 3 + emaSpreadScore).toFixed(2)
+      );
       return {
         side: 'SHORT',
         strategy: 'BREAKOUT_MOMENTUM',
@@ -70,6 +81,8 @@ export function evaluateBreakoutMomentumSignal(
         stopLoss: micro.close + stopDist,
         takeProfit: null,
         sizeMultiplier: 1.0,
+        volumeRatio: micro.volumeRatio,
+        signalScore,
         reason: `${tfLabel}放量跌破前${config.breakoutLookbackBars}根低点 (${micro.prevLow20.toFixed(2)})，量比 ${micro.volumeRatio.toFixed(2)}× ≥ ${config.breakoutVolumeMult}×，大周期 EMA20<EMA50 顺势做空`,
       };
     }

@@ -219,6 +219,10 @@ export interface SignalCandidate {
   stopLoss: number;
   takeProfit: number | null; // null for Breakout Momentum (no rigid fixed TP)
   sizeMultiplier: number;
+  /** Breakout volume ratio vs 20-bar average (used for same-side signal ranking) */
+  volumeRatio?: number;
+  /** Composite signal strength score (higher = stronger breakout leader) */
+  signalScore?: number;
   reason: string;
 }
 
