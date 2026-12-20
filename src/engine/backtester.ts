@@ -85,9 +85,11 @@ function buildAlignedRegimePerSignalBar(
     // Zero-delay Priority 1 check on forming macro bar range > highVolBarAtrMult * prev ATR(14)
     const formingRange = formingHigh - formingLow;
     const prevAtr14 = baseSnap.indicators.atr14;
-    const liveSpikeMult = prevAtr14 > 0 ? formingRange / prevAtr14 : 0;
+    const liveSpikeMult =
+      Number.isFinite(prevAtr14) && prevAtr14 > 0 ? formingRange / prevAtr14 : 0;
 
     if (
+      baseSnap.regime !== 'INSUFFICIENT_DATA' &&
       baseSnap.regime !== 'HIGH_VOLATILITY' &&
       liveSpikeMult > config.highVolBarAtrMult
     ) {
@@ -530,6 +532,7 @@ export function runBacktestComparison(
     EXTREME_SENTIMENT: 0,
     TRENDING: 0,
     RANGING: 0,
+    INSUFFICIENT_DATA: 0,
   };
   for (const pt of refCurve) counts[pt.regime]++;
   const totalPts = Math.max(1, refCurve.length);
@@ -548,6 +551,7 @@ export function runBacktestComparison(
       EXTREME_SENTIMENT: (counts.EXTREME_SENTIMENT / totalPts) * 100,
       TRENDING: (counts.TRENDING / totalPts) * 100,
       RANGING: (counts.RANGING / totalPts) * 100,
+      INSUFFICIENT_DATA: (counts.INSUFFICIENT_DATA / totalPts) * 100,
     },
     results,
   };

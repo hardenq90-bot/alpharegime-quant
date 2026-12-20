@@ -17,9 +17,11 @@ import {
   aggregateCandles,
   computeBollingerBands,
   computeEMA,
+  computeMacroIndicatorsSeries,
   computeWilderADX,
   computeWilderATR,
   computeWilderRSI,
+  trimClosedExchangeCandles,
 } from '../indicators.ts';
 import {
   createInitialRegimeState,
@@ -45,6 +47,7 @@ import {
 import {
   evaluateAntiOverwriteGuard,
   normalizePaperDoc,
+  pullPaperStateFromCloud,
   pushPaperStateToCloud,
 } from '../../services/paperCloudSync.ts';
 import { buildDailyPnlSummary, toBeijingDateKey } from '../dailyPnl.ts';
@@ -2560,4 +2563,99 @@ test('Correlation Risk Controls: Same-Side Cap (3/3), Signal Ranking Priority & 
   assert.equal(migrated.account.max_same_side_positions, 3);
   assert.equal(migrated.account.max_daily_loss_pct, 4.0);
   assert.equal(migrated.account.long_positions_count, migrated.positions.filter((p) => p.side === 'LONG').length);
+});
+
+test('Macro 4H/1H Warmup Guard, Incomplete/Unclosed Bar Trimming, and 10s Cloud Hydration Timeout', async () => {
+  const cfg: EngineConfig = { ...DEFAULT_ENGINE_CONFIG, macroTimeframe: '4H', trendDebounceBars: 2 };
+  const FOUR_H_MS = 4 * 60 * 60 * 1000;
+  const FIFTEEN_M_MS = 15 * 60 * 1000;
+
+  // 1. Fewer than 60 closed 4H bars -> EMA60/ATR60 MUST remain NaN (no close-price substitution) & regime MUST be INSUFFICIENT_DATA
+  const short4h: Candle[] = [];
+  const start4h = Date.UTC(2026, 9, 1, 0, 0, 0);
+  for (let i = 0; i < 59; i++) {
+    const px = 100 + i * 1.2;
+    short4h.push({
+      timestamp: start4h + i * FOUR_H_MS,
+      open: px - 0.3,
+      high: px + 0.8,
+      low: px - 0.6,
+      close: px + 0.4,
+      volume: 1000,
+      fundingRate: 0.0001,
+      openInterest: 500_000_000,
+    });
+  }
+  const shortInds = computeMacroIndicatorsSeries(short4h, cfg.minEmaSpreadPct);
+  assert.ok(Number.isNaN(shortInds[58].ema60), 'EMA60 must stay NaN when fewer than 60 bars');
+  assert.ok(Number.isNaN(shortInds[58].atr60), 'ATR60 must stay NaN when fewer than 60 bars');
+  assert.equal(shortInds[58].warmupComplete, false);
+  const shortReg = evaluateRegimeSeries('BTCUSDT', '4H', short4h, cfg);
+  assert.equal(
+    shortReg.snapshots[58].regime,
+    'INSUFFICIENT_DATA',
+    'Insufficient warmup must report INSUFFICIENT_DATA rather than RANGING'
+  );
+
+  // 2. With 300 closed 4H trend bars -> EMA60/ATR60 fully warmed and 2-bar debounce enters TRENDING BULL cleanly
+  const long4h: Candle[] = [...short4h];
+  for (let i = 59; i < 300; i++) {
+    const px = 100 + i * 1.2;
+    long4h.push({
+      timestamp: start4h + i * FOUR_H_MS,
+      open: px - 0.3,
+      high: px + 0.8,
+      low: px - 0.6,
+      close: px + 0.4,
+      volume: 1000,
+      fundingRate: 0.0001,
+      openInterest: 500_000_000,
+    });
+  }
+  const longReg = evaluateRegimeSeries('BTCUSDT', '4H', long4h, cfg);
+  const lastLong = longReg.snapshots[longReg.snapshots.length - 1];
+  assert.equal(lastLong.regime, 'TRENDING');
+  assert.equal(lastLong.trendDirection, 'BULL');
+  assert.ok(Number.isFinite(lastLong.indicators.ema60) && Number.isFinite(lastLong.indicators.atr60));
+
+  // 3. Drop incomplete first bucket (< 16 bars) AND unclosed last bucket (< 16 bars or bucketEnd > nowMs)
+  const partial15m: Candle[] = [];
+  // Start 2 bars late (14 bars in first 4H bucket = incomplete!), then 3 full 4H buckets (48 bars), then 5 bars into forming last 4H bucket
+  const base4h = Date.UTC(2026, 10, 1, 0, 0, 0);
+  const startOffset = base4h + 2 * FIFTEEN_M_MS;
+  for (let i = 0; i < 14 + 48 + 5; i++) {
+    partial15m.push({
+      timestamp: startOffset + i * FIFTEEN_M_MS,
+      open: 100,
+      high: 101,
+      low: 99,
+      close: 100.5,
+      volume: 100,
+      fundingRate: 0.0001,
+      openInterest: 1e8,
+    });
+  }
+  const rawAgg = aggregateCandles(partial15m, 16);
+  assert.equal(rawAgg.length, 5, 'Raw aggregation produces 5 buckets (1 incomplete first + 3 full + 1 unclosed last)');
+  const cleanAgg = aggregateCandles(partial15m, 16, { dropIncomplete: true });
+  assert.equal(cleanAgg.length, 3, 'dropIncomplete must drop both incomplete first bucket and unclosed last bucket');
+  assert.equal(cleanAgg[0].timestamp, base4h + FOUR_H_MS);
+  assert.equal(cleanAgg[2].timestamp, base4h + 3 * FOUR_H_MS);
+
+  // 4. trimClosedExchangeCandles drops trailing unclosed candle (openTime + 4h > nowMs) & leading boundary bar
+  const nowInsideLast = long4h[long4h.length - 1].timestamp + FOUR_H_MS / 2;
+  const trimmedExchange = trimClosedExchangeCandles(long4h, FOUR_H_MS, nowInsideLast, true);
+  assert.equal(trimmedExchange.length, long4h.length - 2, 'Must drop 1 leading boundary bar and 1 unclosed trailing bar');
+  assert.equal(trimmedExchange[0].timestamp, long4h[1].timestamp);
+  assert.equal(trimmedExchange[trimmedExchange.length - 1].timestamp, long4h[long4h.length - 2].timestamp);
+
+  // 5. pullPaperStateFromCloud enforces strict timeout instead of hanging indefinitely
+  const stalledPull = await pullPaperStateFromCloud('timeout-test', {
+    timeoutMs: 80,
+    fetchRow: () => new Promise(() => {}), // never resolves
+  });
+  assert.equal(stalledPull.ok, false);
+  assert.equal(stalledPull.cloudDoc, null);
+  assert.equal(stalledPull.status.kind, 'TIMEOUT');
+  assert.ok(stalledPull.status.label.includes('超时'));
 });

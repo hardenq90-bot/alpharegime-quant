@@ -129,30 +129,47 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
 
-  // Price bounds for active chart mode
+  // Price bounds for active chart mode (strictly finite-safe so warmup NaNs never poison scale)
   const { minP, maxP, maxVol } = useMemo(() => {
     let mn = Infinity;
     let mx = -Infinity;
     let mv = 1;
+    const includeVal = (v: number | undefined) => {
+      if (v !== undefined && Number.isFinite(v)) {
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+      }
+    };
     if (chartMode === 'MACRO') {
       for (let i = 0; i < visMacroCandles.length; i++) {
         const c = visMacroCandles[i];
-        const ind = visSnaps[i].indicators;
-        mn = Math.min(mn, c.low, ind.bollinger.lower, ind.ema20, ind.ema60);
-        mx = Math.max(mx, c.high, ind.bollinger.upper, ind.ema20, ind.ema60);
+        const ind = visSnaps[i]?.indicators;
+        includeVal(c.low);
+        includeVal(c.high);
+        if (ind) {
+          includeVal(ind.bollinger.lower);
+          includeVal(ind.bollinger.upper);
+          includeVal(ind.ema20);
+          includeVal(ind.ema60);
+        }
       }
     } else {
       for (let i = 0; i < visMicroCandles.length; i++) {
         const c = visMicroCandles[i];
         const m = visMicro[i];
-        mn = Math.min(mn, c.low, m.bollinger.lower, m.prevLow20);
-        mx = Math.max(mx, c.high, m.bollinger.upper, m.prevHigh20);
+        includeVal(c.low);
+        includeVal(c.high);
+        includeVal(m.bollinger.lower);
+        includeVal(m.bollinger.upper);
+        includeVal(m.prevLow20);
+        includeVal(m.prevHigh20);
         if (c.volume > mv) mv = c.volume;
       }
     }
     if (pos) {
-      mn = Math.min(mn, pos.currentStopLoss, pos.entryPrice, pos.takeProfit ?? pos.entryPrice);
-      mx = Math.max(mx, pos.currentStopLoss, pos.entryPrice, pos.takeProfit ?? pos.entryPrice);
+      includeVal(pos.currentStopLoss);
+      includeVal(pos.entryPrice);
+      if (pos.takeProfit !== null) includeVal(pos.takeProfit);
     }
     if (!Number.isFinite(mn) || !Number.isFinite(mx) || mx <= mn) {
       return { minP: 0, maxP: 100, maxVol: 1 };
@@ -168,15 +185,35 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
   const stepW = activeLen > 1 ? plotW / (activeLen - 1) : 12;
   const candleW = Math.max(3, Math.min(9, stepW * 0.6));
 
-  const buildMacroPath = (getter: (s: RegimeSnapshot) => number) =>
-    visSnaps
-      .map((s, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(getter(s)).toFixed(1)}`)
-      .join(' ');
+  const buildMacroPath = (getter: (s: RegimeSnapshot) => number) => {
+    let segStarted = false;
+    const parts: string[] = [];
+    for (let i = 0; i < visSnaps.length; i++) {
+      const val = getter(visSnaps[i]);
+      if (!Number.isFinite(val)) {
+        segStarted = false;
+        continue;
+      }
+      parts.push(`${segStarted ? 'L' : 'M'}${xOf(i).toFixed(1)},${yOf(val).toFixed(1)}`);
+      segStarted = true;
+    }
+    return parts.join(' ');
+  };
 
-  const buildMicroPath = (getter: (m: (typeof visMicro)[number]) => number) =>
-    visMicro
-      .map((m, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(getter(m)).toFixed(1)}`)
-      .join(' ');
+  const buildMicroPath = (getter: (m: (typeof visMicro)[number]) => number) => {
+    let segStarted = false;
+    const parts: string[] = [];
+    for (let i = 0; i < visMicro.length; i++) {
+      const val = getter(visMicro[i]);
+      if (!Number.isFinite(val)) {
+        segStarted = false;
+        continue;
+      }
+      parts.push(`${segStarted ? 'L' : 'M'}${xOf(i).toFixed(1)},${yOf(val).toFixed(1)}`);
+      segStarted = true;
+    }
+    return parts.join(' ');
+  };
 
   const activeMacroHover =
     chartMode === 'MACRO' && hoverIdx !== null && visSnaps[hoverIdx]
@@ -187,7 +224,12 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
       ? visMicro[hoverIdx]
       : visMicro[visMicro.length - 1];
 
-  const isDualResonant = symbolState.regime1h.regime === symbolState.regime4h.regime;
+  const sym = symbolState.profile.symbol;
+  const anyInsufficient =
+    symbolState.regime1h.regime === 'INSUFFICIENT_DATA' ||
+    symbolState.regime4h.regime === 'INSUFFICIENT_DATA';
+  const isDualResonant =
+    !anyInsufficient && symbolState.regime1h.regime === symbolState.regime4h.regime;
 
   return (
     <div className="bg-[#0d121c] border border-slate-800/90 rounded-xl overflow-hidden">
@@ -199,7 +241,7 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
               {symbolState.profile.symbol}
             </span>
             <span className="text-xs font-mono-num text-cyan-300 font-semibold">
-              ${formatPrice(latestPrice)}
+              ${formatPrice(latestPrice, sym)}
             </span>
           </div>
           <RegimeBadge
@@ -260,7 +302,7 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
               compact
             />
             <span className="text-[11px] font-mono-num text-slate-400">
-              (ADX {symbolState.regime1h.indicators.adx14.toFixed(1)})
+              (ADX {Number.isFinite(symbolState.regime1h.indicators.adx14) ? symbolState.regime1h.indicators.adx14.toFixed(1) : '--'} · {symbolState.candles1h.length}根)
             </span>
           </div>
           <div className="flex items-center gap-1.5">
@@ -271,17 +313,23 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
               compact
             />
             <span className="text-[11px] font-mono-num text-slate-400">
-              (ADX {symbolState.regime4h.indicators.adx14.toFixed(1)})
+              (ADX {Number.isFinite(symbolState.regime4h.indicators.adx14) ? symbolState.regime4h.indicators.adx14.toFixed(1) : '--'} · {symbolState.candles4h.length}根)
             </span>
           </div>
           <span
             className={`text-[11px] px-2 py-0.5 rounded font-medium ${
-              isDualResonant
-                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                : 'bg-amber-500/12 text-amber-300 border border-amber-500/30'
+              anyInsufficient
+                ? 'bg-slate-800 text-slate-300 border border-slate-700'
+                : isDualResonant
+                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                  : 'bg-amber-500/12 text-amber-300 border border-amber-500/30'
             }`}
           >
-            {isDualResonant ? '双周期同态共振' : '大小周期分歧（以选定主周期路由）'}
+            {anyInsufficient
+              ? '部分周期数据不足（需至少60根已收盘K线）'
+              : isDualResonant
+                ? '双周期同态共振'
+                : '大小周期分歧（以选定主周期展示）'}
           </span>
         </div>
 
@@ -328,22 +376,35 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
               <>
                 <div className="flex flex-wrap items-center gap-3">
                   <span className="text-cyan-400">
-                    ― EMA20: {formatPrice(activeMacroHover.indicators.ema20)}
+                    ― EMA20: {formatPrice(activeMacroHover.indicators.ema20, sym)}
                   </span>
-                  <span className="text-amber-400">
-                    ― EMA60: {formatPrice(activeMacroHover.indicators.ema60)}
+                  <span className="text-emerald-400" title="放量突破开仓方向过滤使用大周期 EMA20/50">
+                    EMA50(突破过滤): {formatPrice(activeMacroHover.indicators.ema50 ?? NaN, sym)}
+                  </span>
+                  <span className="text-amber-400" title="大周期市场状态 P3 单边趋势判定使用 EMA20/60">
+                    ― EMA60(状态判定): {formatPrice(activeMacroHover.indicators.ema60, sym)}
                   </span>
                   <span className="text-slate-400">
-                    BB(20,2): {formatPrice(activeMacroHover.indicators.bollinger.lower)} ~{' '}
-                    {formatPrice(activeMacroHover.indicators.bollinger.upper)}
+                    BB(20,2): {formatPrice(activeMacroHover.indicators.bollinger.lower, sym)} ~{' '}
+                    {formatPrice(activeMacroHover.indicators.bollinger.upper, sym)}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 text-slate-400">
                   <span>
-                    ADX: <strong className="text-slate-200">{activeMacroHover.indicators.adx14.toFixed(1)}</strong>
+                    ADX:{' '}
+                    <strong className="text-slate-200">
+                      {Number.isFinite(activeMacroHover.indicators.adx14)
+                        ? activeMacroHover.indicators.adx14.toFixed(1)
+                        : '--'}
+                    </strong>
                   </span>
                   <span>
-                    RSI: <strong className="text-slate-200">{activeMacroHover.indicators.rsi14.toFixed(1)}</strong>
+                    RSI:{' '}
+                    <strong className="text-slate-200">
+                      {Number.isFinite(activeMacroHover.indicators.rsi14)
+                        ? activeMacroHover.indicators.rsi14.toFixed(1)
+                        : '--'}
+                    </strong>
                   </span>
                   <span>
                     FR:{' '}
@@ -357,13 +418,13 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
               <>
                 <div className="flex flex-wrap items-center gap-3">
                   <span className="text-emerald-400">
-                    ┈ 20根高点: {formatPrice(activeMicroHover?.prevHigh20 ?? 0)}
+                    ┈ 20根高点: {formatPrice(activeMicroHover?.prevHigh20 ?? 0, sym)}
                   </span>
                   <span className="text-rose-400">
-                    ┈ 20根低点: {formatPrice(activeMicroHover?.prevLow20 ?? 0)}
+                    ┈ 20根低点: {formatPrice(activeMicroHover?.prevLow20 ?? 0, sym)}
                   </span>
                   <span className="text-cyan-400">
-                    ― EMA20: {formatPrice(activeMicroHover?.ema20 ?? 0)}
+                    ― EMA20: {formatPrice(activeMicroHover?.ema20 ?? 0, sym)}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 text-slate-400">
@@ -388,7 +449,7 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
                   <span>
                     15m ATR:{' '}
                     <strong className="text-slate-200">
-                      {formatPrice(activeMicroHover?.atr14 ?? 0)}
+                      {formatPrice(activeMicroHover?.atr14 ?? 0, sym)}
                     </strong>
                   </span>
                 </div>
@@ -444,7 +505,7 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
                       fontSize="10"
                       fontFamily="JetBrains Mono, monospace"
                     >
-                      {formatPrice(p)}
+                      {formatPrice(p, sym)}
                     </text>
                   </g>
                 );
@@ -667,6 +728,9 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
                   <span className="inline-flex items-center gap-1">
                     <span className="w-2.5 h-1.5 rounded-sm bg-amber-400" /> 宽幅震荡
                   </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2.5 h-1.5 rounded-sm bg-slate-500" /> 数据不足
+                  </span>
                 </div>
               ) : (
                 <div className="flex items-center gap-3">
@@ -694,7 +758,13 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
                   当前持仓与动态出场状态 (旧仓位保护机制)
                 </span>
               </div>
-              <StrategyPill strategy={latestSnap.activeStrategy} compact />
+              <StrategyPill
+                strategy={latestSnap.activeStrategy}
+                regime={latestSnap.regime}
+                enableExtremeReversal={config.enableExtremeReversal}
+                signalTimeframe={config.signalTimeframe || '15m'}
+                compact
+              />
             </div>
 
             {pos ? (
@@ -714,19 +784,19 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
                 <div className="bg-slate-900/80 rounded p-2 border border-slate-800">
                   <div className="text-[10px] text-slate-400">开仓均价 / 现价</div>
                   <div className="text-slate-100 font-semibold mt-0.5">
-                    {formatPrice(pos.entryPrice)} → {formatPrice(latestPrice)}
+                    {formatPrice(pos.entryPrice, sym)} → {formatPrice(latestPrice, sym)}
                   </div>
                 </div>
                 <div className="bg-slate-900/80 rounded p-2 border border-slate-800">
                   <div className="text-[10px] text-slate-400">当前止损 / 追踪规则</div>
                   <div className="text-rose-300 font-semibold mt-0.5">
-                    {formatPrice(pos.currentStopLoss)}{' '}
+                    {formatPrice(pos.currentStopLoss, sym)}{' '}
                     <span className="text-[10px] text-slate-400">
                       {pos.tightenedByHighVol
                         ? '(1.0×ATR收紧)'
                         : pos.trailingAtrMult
                           ? `(${pos.trailingAtrMult}×ATR)`
-                          : '(初始SL)'}
+                          : '(阶梯保护SL)'}
                     </span>
                   </div>
                 </div>
@@ -734,18 +804,24 @@ export const SymbolInspector: React.FC<SymbolInspectorProps> = ({
                   <div className="text-[10px] text-slate-400">止盈 / 分批状态</div>
                   <div className="text-cyan-300 font-semibold mt-0.5">
                     {pos.takeProfit !== null
-                      ? `固定 ${formatPrice(pos.takeProfit)}`
+                      ? `固定 ${formatPrice(pos.takeProfit, sym)}`
                       : pos.partialTpDone
-                        ? '已1.5R平40%·保本'
-                        : '待1.5R平40%'}
+                        ? '已1.0R平半仓·底线+0.3R'
+                        : '待0.6R保本/1.0R平半'}
                   </div>
                 </div>
               </div>
             ) : (
               <div className="text-xs text-slate-400">
-                {latestSnap.entryLocked
-                  ? '当前处于【高危波动】状态，全局锁仓禁止开新单；等待振幅与 ATR 比值回落。'
-                  : `当前空仓，策略路由器正监听 15m K线信号，路由目标：${latestSnap.activeStrategy}`}
+                {latestSnap.regime === 'INSUFFICIENT_DATA'
+                  ? '当前大周期已收盘 K 线不足 60 根（数据不足），EMA60 / ATR60 预热未完成，暂不产生状态判定与开仓信号。'
+                  : latestSnap.regime === 'HIGH_VOLATILITY'
+                    ? `当前处于【高危波动】观测预警态（主引擎已关闭高危锁仓与 1.0×ATR 止损收紧，仍按纯放量突破动量 ${config.signalTimeframe || '15m'} + 大周期 EMA20/50 过滤监听信号，请注意波动风险）。`
+                    : latestSnap.regime === 'EXTREME_SENTIMENT'
+                      ? config.enableExtremeReversal
+                        ? '当前处于【极端情绪】状态，可选极端费率反转模块已开启（50%轻仓）。'
+                        : `当前处于【极端情绪】情绪预警态（极端费率反转模块已关闭，主引擎不逆势开单，仅顺大周期 EMA20/50 监听 ${config.signalTimeframe || '15m'} 放量突破信号）。`
+                      : `当前空仓，主引擎正监听 ${config.signalTimeframe || '15m'} 放量突破信号（大周期 EMA20/50 顺势过滤）。`}
               </div>
             )}
           </div>

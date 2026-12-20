@@ -44,6 +44,8 @@ interface PaperTradingViewProps {
   backendError: string | null;
   busyAction: string | null;
   isCloudLoaded: boolean;
+  cloudHydrationError: string | null;
+  isNonLiveData: boolean;
   signalTimeframe: SignalTimeframe;
   cloudSyncStatus: CloudSyncStatus;
   onSyncNow: () => void;
@@ -154,6 +156,8 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
   backendError,
   busyAction,
   isCloudLoaded,
+  cloudHydrationError,
+  isNonLiveData,
   signalTimeframe,
   cloudSyncStatus,
   onSyncNow,
@@ -350,7 +354,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                 </h2>
                 <span
                   className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/40"
-                  title="全天候执行放量突破动量：1.5R平40%保本 + 2.0×ATR追踪；高危1.0×ATR收紧、高危锁仓、布林带回归与极端反转均已关闭"
+                  title="全天候执行纯放量突破动量（大周期 EMA20/50 过滤 + 0.6R保本 / 1.0R平半+0.3R / 1.2R&2.0R追踪 / 6h正盈·12h超时）；高危1.0×ATR收紧、高危锁仓、布林带回归与极端反转均已关闭"
                 >
                   主引擎：纯放量突破动量（{signalTimeframe}）
                 </span>
@@ -443,8 +447,12 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             <button
               type="button"
               onClick={onScanNow}
-              disabled={writesLocked}
-              title="主动手动触发一次实盘信号扫描并经防倒退校验后同步云端"
+              disabled={writesLocked || isNonLiveData}
+              title={
+                isNonLiveData
+                  ? '当前为模拟/回退数据（非实时行情），已禁止扫描信号并写入云端模拟盘'
+                  : '主动手动触发一次实盘信号扫描并经防倒退校验后同步云端'
+              }
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-900 text-slate-200 border border-slate-700 hover:bg-slate-800 cursor-pointer disabled:opacity-45"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'scan' ? 'animate-spin' : ''}`} />
@@ -454,8 +462,12 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
             <button
               type="button"
               onClick={onReplayRecent}
-              disabled={writesLocked || !acct.auto_enabled}
-              title="主动点击后使用最近 24 小时真实 Binance 15m K 线演练并经防倒退校验同步云端"
+              disabled={writesLocked || !acct.auto_enabled || isNonLiveData}
+              title={
+                isNonLiveData
+                  ? '当前为模拟/回退数据（非实时行情），已禁止基于假数据演练并写入云端'
+                  : '主动点击后使用最近 24 小时真实 15m K 线演练并经防倒退校验同步云端'
+              }
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 hover:bg-cyan-500/25 cursor-pointer disabled:opacity-40"
             >
               <FastForward className="w-3.5 h-3.5" />
@@ -464,21 +476,44 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
           </div>
         </div>
 
-        {/* Rule 1: Hydration Lock Banner */}
+        {/* Rule 1: Hydration Lock Banner (with explicit 10s timeout / failure reason & Retry) */}
         {!isCloudLoaded && (
-          <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <div
+            className={`p-3 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+              cloudHydrationError
+                ? 'bg-rose-500/12 border-rose-500/45 text-rose-100'
+                : 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+            }`}
+          >
             <div className="flex items-center gap-2">
-              <Lock className="w-4 h-4 shrink-0 text-amber-300" />
+              {cloudHydrationError ? (
+                <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+              ) : (
+                <Lock className="w-4 h-4 shrink-0 text-amber-300" />
+              )}
               <span>
-                <strong>初始化加载锁生效（isCloudLoaded = false）</strong>：正在等待首次从 Supabase 读取最新云端账户，完成前已禁止所有写入操作，彻底杜绝空白状态或旧缓存覆盖云端。
+                {cloudHydrationError ? (
+                  <>
+                    <strong>云端加载失败 · 写入已锁定（isCloudLoaded = false）</strong>：{cloudHydrationError}
+                  </>
+                ) : (
+                  <>
+                    <strong>初始化加载锁生效（isCloudLoaded = false）</strong>：正在等待首次从 Supabase 读取最新云端账户（超过 10 秒将自动报错），完成前已禁止所有写入操作，彻底杜绝空白状态或旧缓存覆盖云端。
+                  </>
+                )}
               </span>
             </div>
             <button
               type="button"
               onClick={onSyncNow}
-              className="px-3 py-1 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-100 hover:bg-amber-500/30 cursor-pointer shrink-0 font-medium"
+              disabled={cloudSyncStatus.kind === 'HYDRATING' || cloudSyncStatus.kind === 'SYNCING'}
+              className={`px-3 py-1 rounded-md border cursor-pointer shrink-0 font-semibold disabled:opacity-50 ${
+                cloudHydrationError
+                  ? 'bg-rose-500/25 border-rose-400/50 text-rose-100 hover:bg-rose-500/35'
+                  : 'bg-amber-500/20 border-amber-500/40 text-amber-100 hover:bg-amber-500/30'
+              }`}
             >
-              重新拉取云端
+              {cloudSyncStatus.kind === 'HYDRATING' ? '拉取中...' : '重试拉取云端'}
             </button>
           </div>
         )}
@@ -623,10 +658,10 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                 <th className="py-2.5 px-4">币种 / 方向 / 杠杆</th>
                 <th className="py-2.5 px-3">触发策略 & 锁利阶段</th>
                 <th className="py-2.5 px-3 text-right">开仓均价</th>
-                <th className="py-2.5 px-3 text-right">实时标记价</th>
+                <th className="py-2.5 px-3 text-right">{isNonLiveData ? '最近同步标记价' : '实时标记价'}</th>
                 <th className="py-2.5 px-3 text-right">动态保护止损 / 极值参考</th>
                 <th className="py-2.5 px-3 text-right">保证金 / 预估强平价</th>
-                <th className="py-2.5 px-3 text-right">实时盈亏 (USD / %)</th>
+                <th className="py-2.5 px-3 text-right">{isNonLiveData ? '参考盈亏 (USD / %)' : '实时盈亏 (USD / %)'}</th>
                 <th className="py-2.5 px-4 text-right">人工干预</th>
               </tr>
             </thead>
@@ -731,10 +766,10 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right text-slate-200 whitespace-nowrap">
-                      ${formatPrice(pos.entry_price)}
+                      ${formatPrice(pos.entry_price, pos.symbol)}
                     </td>
                     <td className="py-3 px-3 text-right font-semibold text-cyan-300 whitespace-nowrap">
-                      ${formatPrice(pos.mark_price)}
+                      ${formatPrice(pos.mark_price, pos.symbol)}
                     </td>
                     <td className="py-3 px-3 text-right whitespace-nowrap">
                       <div className="flex items-center justify-end gap-1.5">
@@ -751,7 +786,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                                     : 'text-rose-300'
                           }`}
                         >
-                          SL ${formatPrice(pos.current_stop_loss)}
+                          SL ${formatPrice(pos.current_stop_loss, pos.symbol)}
                         </span>
                         {stage === 'TRAILING_2R' && (
                           <span className="font-sans text-[10px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/35">
@@ -776,20 +811,20 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                       </div>
                       <div className="text-[10px] text-slate-400 mt-0.5">
                         {pos.take_profit !== null
-                          ? `固定TP $${formatPrice(pos.take_profit)}`
+                          ? `固定TP $${formatPrice(pos.take_profit, pos.symbol)}`
                           : isTrailing
-                            ? `极值 $${formatPrice(pos.trailing_peak_price ?? pos.mark_price)} (+${peakR.toFixed(2)}R) · 回撤${pos.trailing_r_mult ?? PAPER_TRAILING_PULLBACK_R}R`
+                            ? `极值 $${formatPrice(pos.trailing_peak_price ?? pos.mark_price, pos.symbol)} (+${peakR.toFixed(2)}R) · 回撤${pos.trailing_r_mult ?? PAPER_TRAILING_PULLBACK_R}R`
                             : stage === 'HALF_CLOSED_1R'
-                              ? `已抬至+0.3R · 1.2R追踪 $${formatPrice(tp12r)}`
+                              ? `已抬至+0.3R · 1.2R追踪 $${formatPrice(tp12r, pos.symbol)}`
                               : stage === 'BREAKEVEN_0_6R'
-                                ? `已锁+0.15% · 1.0R平半 $${formatPrice(tp10r)}`
-                                : `0.6R保本 $${formatPrice(tp06r)} · 1.0R平半 $${formatPrice(tp10r)}`}
+                                ? `已锁+0.15% · 1.0R平半 $${formatPrice(tp10r, pos.symbol)}`
+                                : `0.6R保本 $${formatPrice(tp06r, pos.symbol)} · 1.0R平半 $${formatPrice(tp10r, pos.symbol)}`}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right whitespace-nowrap">
                       <div className="text-slate-200">${pos.isolated_margin.toFixed(2)}</div>
                       <div className="text-[10px] text-amber-400 mt-0.5">
-                        强平 ${formatPrice(pos.liq_price)}
+                        强平 ${formatPrice(pos.liq_price, pos.symbol)}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right whitespace-nowrap">
@@ -814,7 +849,12 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onManualClose(pos.id)}
-                        disabled={writesLocked}
+                        disabled={writesLocked || isNonLiveData}
+                        title={
+                          isNonLiveData
+                            ? '当前为模拟/回退数据（非实时价格），已禁止手动平仓写入云端'
+                            : '按当前实时市价手动平仓并同步云端'
+                        }
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/40 hover:bg-rose-500/30 transition-colors cursor-pointer disabled:opacity-40"
                       >
                         <XCircle className="w-3.5 h-3.5" />
@@ -1242,7 +1282,7 @@ export const PaperTradingView: React.FC<PaperTradingViewProps> = ({
                       {fmtTime(t.opened_at)} → {fmtTime(t.closed_at)}
                     </td>
                     <td className="py-2.5 px-3 text-right text-slate-200 whitespace-nowrap">
-                      ${formatPrice(t.entry_price)} → ${formatPrice(t.exit_price)}
+                      ${formatPrice(t.entry_price, t.symbol)} → ${formatPrice(t.exit_price, t.symbol)}
                     </td>
                     <td className="py-2.5 px-3 text-right text-slate-400 whitespace-nowrap">
                       <div>-${t.fee.toFixed(2)}</div>

@@ -17,7 +17,7 @@ import {
 import { runBacktestComparison } from '../engine/backtester.ts';
 import {
   exportTradesToCsv,
-  fetchBinancePerpBundle,
+  fetchBrowserMarketBundle,
   parseCustomCandlesData,
 } from '../engine/binanceFeed.ts';
 import { generateMultiRegimeSeries, SYMBOL_POOL } from '../engine/marketSimulator.ts';
@@ -148,7 +148,9 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
     setBinanceLoading(true);
     setBinanceError(null);
 
-    fetchBinancePerpBundle(profiles.length > 0 ? profiles : [SYMBOL_POOL[0]], barCount)
+    fetchBrowserMarketBundle(profiles.length > 0 ? profiles : [SYMBOL_POOL[0]], barCount, {
+      includeMacro: false,
+    })
       .then((res) => {
         if (cancelled) return;
         const list = Object.entries(res.candlesBySymbol).map(([symbol, candles15m]) => ({
@@ -1402,7 +1404,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ config, onApplyConfi
                         </div>
                       </td>
                       <td className="py-2.5 px-3 text-right text-slate-300 whitespace-nowrap">
-                        {formatPrice(t.entryPrice)} → {formatPrice(t.exitPrice)}
+                        {formatPrice(t.entryPrice, t.symbol)} → {formatPrice(t.exitPrice, t.symbol)}
                       </td>
                       <td className="py-2.5 px-3 text-right text-rose-400/90 whitespace-nowrap">
                         -${(t.fees + t.slippageCost).toFixed(1)}

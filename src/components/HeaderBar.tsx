@@ -31,6 +31,7 @@ interface HeaderBarProps {
   dataSource: DataSourceMode;
   onChangeDataSource: (mode: DataSourceMode) => void;
   feedStatus: LiveFeedStatus;
+  isNonLiveData: boolean;
   onRefreshLive: () => void;
   isPlaying: boolean;
   onTogglePlay: () => void;
@@ -45,6 +46,7 @@ interface HeaderBarProps {
   paperError: string | null;
   paperBusy: boolean;
   isCloudLoaded: boolean;
+  cloudHydrationError: string | null;
   onToggleAutoPaper: (enabled: boolean) => void;
   cloudSyncStatus: CloudSyncStatus;
   onSyncNow: () => void;
@@ -59,6 +61,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   dataSource,
   onChangeDataSource,
   feedStatus,
+  isNonLiveData,
   onRefreshLive,
   isPlaying,
   onTogglePlay,
@@ -73,6 +76,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   paperError,
   paperBusy,
   isCloudLoaded,
+  cloudHydrationError,
   onToggleAutoPaper,
   cloudSyncStatus,
   onSyncNow,
@@ -97,7 +101,9 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   const statusText = paperError
     ? '模拟盘后端离线'
     : !isCloudLoaded
-      ? '云端加载中 · 写入已锁定'
+      ? cloudHydrationError
+        ? '云端加载失败 · 写入已锁定'
+        : '云端加载中 · 写入已锁定'
       : autoOn
         ? lastScanAgo !== null
           ? `云端托管运行中 · 上次扫描 ${lastScanAgo} 秒前`
@@ -125,13 +131,13 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 <span
                   data-testid="active-engine-badge"
                   className="hidden md:inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 whitespace-nowrap"
-                  title="当前全自动模拟盘与云端定时托管默认运行引擎：纯放量突破动量（1.5R平40%+保本+2.0×ATR追踪，无高危锁仓/收紧）"
+                  title="当前全自动模拟盘与云端定时托管默认运行引擎：纯放量突破动量（大周期 EMA20/50 突破过滤 + 阶梯锁利；已关闭高危锁仓与 1.0×ATR 收紧）"
                 >
                   纯放量突破动量（{signalTimeframe}）
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 hidden 2xl:block">
-                纯放量突破动量（{signalTimeframe}） · 1.5R分批保本 + 2.0×ATR追踪 · 24H 云端模拟盘
+                纯放量突破动量（{signalTimeframe}） · 阶梯锁利 (0.6R保本/1R平半/追踪) · 24H 云端模拟盘
               </p>
             </div>
           </div>
@@ -147,7 +153,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               }`}
             >
               <Activity className="w-3.5 h-3.5" />
-              <span>实时扫描台</span>
+              <span>{isNonLiveData ? '状态扫描台 (模拟)' : '实时扫描台'}</span>
             </button>
             <button
               type="button"
@@ -227,16 +233,35 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             <span className="hidden xl:inline-flex items-center gap-1.5 pl-2 border-l border-slate-700/80 text-[11px] font-mono-num whitespace-nowrap">
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  paperError
+                  paperError || (!isCloudLoaded && cloudHydrationError)
                     ? 'bg-rose-500'
                     : autoOn
                       ? 'bg-emerald-400 animate-pulse'
                       : 'bg-slate-500'
                 }`}
               />
-              <span className={autoOn ? 'text-emerald-200' : 'text-slate-400'}>
+              <span
+                className={
+                  !isCloudLoaded && cloudHydrationError
+                    ? 'text-rose-300 font-semibold'
+                    : autoOn
+                      ? 'text-emerald-200'
+                      : 'text-slate-400'
+                }
+                title={!isCloudLoaded && cloudHydrationError ? cloudHydrationError : undefined}
+              >
                 {statusText}
               </span>
+              {!isCloudLoaded && cloudHydrationError && (
+                <button
+                  type="button"
+                  onClick={onSyncNow}
+                  className="ml-1 px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 hover:bg-rose-500/30 cursor-pointer font-sans font-semibold"
+                  title={cloudHydrationError}
+                >
+                  重试
+                </button>
+              )}
               {paperAcct && (
                 <button
                   type="button"
@@ -250,7 +275,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             </span>
           </div>
 
-          {/* Supabase Cloud Sync Status Pill + Read-Only Manual "立即同步" Button */}
+          {/* Supabase Cloud Sync Status Pill + Read-Only Manual "立即同步" / "重试" Button */}
           <div
             data-testid="cloud-sync-bar"
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] whitespace-nowrap ${
@@ -258,7 +283,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
                 : cloudSyncStatus.kind === 'SYNCING' || cloudSyncStatus.kind === 'HYDRATING'
                   ? 'bg-cyan-500/10 border-cyan-500/35 text-cyan-300'
-                  : cloudSyncStatus.kind === 'GUARD_BLOCKED'
+                  : cloudSyncStatus.kind === 'GUARD_BLOCKED' || cloudSyncStatus.kind === 'TIMEOUT'
                     ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
                     : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
             }`}
@@ -291,7 +316,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                     : ''
                 }`}
               />
-              <span>立即同步</span>
+              <span>{!isCloudLoaded && cloudHydrationError ? '重试' : '立即同步'}</span>
             </button>
           </div>
 

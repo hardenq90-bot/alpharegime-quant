@@ -24,6 +24,7 @@ import {
 
 export const LOCAL_PAPER_STORAGE_KEY = 'alpharegime_paper_account_state_v1';
 const CLIENT_ID_KEY = 'alpharegime_client_id_v1';
+export const CLOUD_PULL_TIMEOUT_MS = 10_000;
 
 export type CloudSyncStateKind =
   | 'IDLE'
@@ -31,6 +32,7 @@ export type CloudSyncStateKind =
   | 'SYNCING'
   | 'SYNCED'
   | 'GUARD_BLOCKED'
+  | 'TIMEOUT'
   | 'PERMISSION_ERROR'
   | 'OFFLINE';
 
@@ -450,17 +452,48 @@ function classifySupabaseError(err: { code?: string; message?: string } | null):
   };
 }
 
+export interface PullCloudOptions {
+  /** Max milliseconds to wait for Supabase SELECT before failing loudly (default 10,000ms) */
+  timeoutMs?: number;
+  /** Optional dependency injection for unit testing timeout & error handling */
+  fetchRow?: () => Promise<{ data: unknown; error: { code?: string; message?: string } | null }>;
+}
+
 /**
  * Read-only SELECT of `id = 'default'` from Supabase `paper_account_state`.
  * NEVER performs any INSERT, UPDATE, or UPSERT.
+ * Enforces a strict 10-second timeout so Hydration Lock never stalls silently forever.
  */
-export async function pullPaperStateFromCloud(clientId: string): Promise<PullCloudResult> {
+export async function pullPaperStateFromCloud(
+  clientId: string,
+  options: PullCloudOptions = {}
+): Promise<PullCloudResult> {
+  const timeoutMs = Math.max(50, options.timeoutMs ?? CLOUD_PULL_TIMEOUT_MS);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+
   try {
-    const { data, error } = await supabase
-      .from(PAPER_STATE_TABLE)
-      .select('*')
-      .eq('id', PAPER_STATE_RECORD_ID)
-      .maybeSingle();
+    const queryPromise: Promise<{
+      data: unknown;
+      error: { code?: string; message?: string } | null;
+    }> = options.fetchRow
+      ? options.fetchRow()
+      : Promise.resolve(
+          supabase
+            .from(PAPER_STATE_TABLE)
+            .select('*')
+            .eq('id', PAPER_STATE_RECORD_ID)
+            .maybeSingle()
+        );
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error(`连接 Supabase 超时（>${Math.round(timeoutMs / 1000)} 秒未响应）`));
+      }, timeoutMs);
+    });
+
+    const { data, error } = await Promise.race([queryPromise, timeoutPromise]);
 
     if (error) {
       const c = classifySupabaseError(error);
@@ -511,17 +544,24 @@ export async function pullPaperStateFromCloud(clientId: string): Promise<PullClo
       },
     };
   } catch (err) {
+    const detailMsg = err instanceof Error ? err.message : '网络异常';
     return {
       ok: false,
       cloudDoc: null,
       status: {
-        kind: 'OFFLINE',
-        label: '离线只读模式',
-        detail: err instanceof Error ? err.message : '网络异常',
+        kind: timedOut ? 'TIMEOUT' : 'OFFLINE',
+        label: timedOut ? '云端加载超时 (写入已锁定)' : '云端连接失败 (写入已锁定)',
+        detail: timedOut
+          ? `${detailMsg}，已保持写入锁以防本地覆盖云端，请检查网络后点击重试。`
+          : `读取 Supabase paper_account_state 失败：${detailMsg}（写入锁保持开启）`,
         lastSyncedAt: null,
         lastDirection: 'NONE',
       },
     };
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
   }
 }
 

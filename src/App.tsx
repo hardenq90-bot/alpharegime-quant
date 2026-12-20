@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bell, X } from 'lucide-react';
-import { fetchBinancePerpBundle } from './engine/binanceFeed.ts';
+import { AlertTriangle, Bell, RefreshCw, X } from 'lucide-react';
+import {
+  DEFAULT_LIVE_BARS_15M,
+  DEFAULT_MACRO_CLOSED_BARS,
+  fetchBrowserMarketBundle,
+} from './engine/binanceFeed.ts';
 import type { DataSourceMode, LiveFeedStatus } from './engine/binanceFeed.ts';
 import {
   aggregateCandles,
@@ -21,7 +25,7 @@ import {
   generateNextLiveCandle,
   SYMBOL_POOL,
 } from './engine/marketSimulator.ts';
-import { evaluateRegimeSeries } from './engine/regimeDetector.ts';
+import { createInsufficientDataSnapshot, evaluateRegimeSeries } from './engine/regimeDetector.ts';
 import { processRouterBar } from './engine/strategyRouter.ts';
 import { DEFAULT_ENGINE_CONFIG } from './engine/types.ts';
 import type {
@@ -54,7 +58,8 @@ import { ParameterPanel } from './components/ParameterPanel.tsx';
 import { BacktestView } from './components/BacktestView.tsx';
 import { PaperTradingView } from './components/PaperTradingView.tsx';
 
-const LIVE_HISTORY_BARS_15M = 960;
+// 5,120 x 15m bars = 1,280 x 1H bars = 320 complete 4H bars (>= 300 bars, full EMA60/ATR60 warmup!)
+const SIM_HISTORY_BARS_15M = 5120;
 
 function evaluateSymbolLiveState(
   profile: SymbolProfile,
@@ -64,16 +69,28 @@ function evaluateSymbolLiveState(
   existingTrades: ClosedTrade[] = [],
   existingEvents: ExecutionEvent[] = [],
   runInitialWarmupRouter = false,
-  override24hChangePct?: number
+  override24hChangePct?: number,
+  directMacro?: { candles1h?: Candle[]; candles4h?: Candle[] }
 ): SymbolLiveState {
-  const candles1h = aggregateCandles(candles15m, 4);
-  const candles4h = aggregateCandles(candles15m, 16);
+  const candles1h =
+    directMacro?.candles1h && directMacro.candles1h.length > 0
+      ? directMacro.candles1h
+      : aggregateCandles(candles15m, 4, { dropIncomplete: true });
+  const candles4h =
+    directMacro?.candles4h && directMacro.candles4h.length > 0
+      ? directMacro.candles4h
+      : aggregateCandles(candles15m, 16, { dropIncomplete: true });
 
   const res1h = evaluateRegimeSeries(profile.symbol, '1H', candles1h, config);
   const res4h = evaluateRegimeSeries(profile.symbol, '4H', candles4h, config);
 
-  const regime1h = res1h.snapshots[res1h.snapshots.length - 1];
-  const regime4h = res4h.snapshots[res4h.snapshots.length - 1];
+  const fallbackTs = candles15m[candles15m.length - 1]?.timestamp ?? Date.now();
+  const regime1h =
+    res1h.snapshots[res1h.snapshots.length - 1] ??
+    createInsufficientDataSnapshot(profile.symbol, '1H', fallbackTs, config, undefined, candles1h.length);
+  const regime4h =
+    res4h.snapshots[res4h.snapshots.length - 1] ??
+    createInsufficientDataSnapshot(profile.symbol, '4H', fallbackTs, config, undefined, candles4h.length);
   const activeRegime = config.macroTimeframe === '4H' ? regime4h : regime1h;
 
   let position = existingPosition;
@@ -151,11 +168,13 @@ function evaluateSymbolLiveState(
   };
 }
 
-function buildSimulatedScannerStates(config: EngineConfig): SymbolLiveState[] {
+function buildSimulatedScannerStates(
+  config: EngineConfig,
+  runWarmupSignals = false
+): SymbolLiveState[] {
   return SYMBOL_POOL.map((profile) => {
-    const full = generateMultiRegimeSeries(profile, 2400);
-    const tail = full.slice(-LIVE_HISTORY_BARS_15M);
-    return evaluateSymbolLiveState(profile, tail, config, null, [], [], true);
+    const full = generateMultiRegimeSeries(profile, SIM_HISTORY_BARS_15M);
+    return evaluateSymbolLiveState(profile, full, config, null, [], [], runWarmupSignals);
   });
 }
 
@@ -237,9 +256,11 @@ export default function App() {
     lastSyncedAt: null,
     lastDirection: 'NONE',
   });
+  const [cloudHydrationError, setCloudHydrationError] = useState<string | null>(null);
 
+  // Boot placeholder MUST NOT generate fake signals or positions before live feed connects!
   const [symbolStates, setSymbolStates] = useState<SymbolLiveState[]>(() =>
-    buildSimulatedScannerStates(config)
+    buildSimulatedScannerStates(config, false)
   );
 
   // Refs for stable async callbacks without stale closures
@@ -251,9 +272,18 @@ export default function App() {
   symbolStatesRef.current = symbolStates;
   const dataSourceRef = useRef<DataSourceMode>(dataSource);
   dataSourceRef.current = dataSource;
+  const feedStatusRef = useRef<LiveFeedStatus>(feedStatus);
+  feedStatusRef.current = feedStatus;
   const candles5mBySymbolRef = useRef<Record<string, Candle[]>>({});
+  const candles1hBySymbolRef = useRef<Record<string, Candle[]>>({});
+  const candles4hBySymbolRef = useRef<Record<string, Candle[]>>({});
   const cloudPullBusyRef = useRef<boolean>(false);
   const cloudWriteBusyRef = useRef<boolean>(false);
+
+  const isFallbackSimulated =
+    dataSource === 'BINANCE_LIVE' &&
+    (Boolean(feedStatus.error) || feedStatus.syncedSymbols === 0);
+  const isNonLiveData = dataSource === 'SIMULATED' || isFallbackSimulated;
 
   const paperState = useMemo(() => buildPaperStateResponse(paperDoc), [paperDoc]);
 
@@ -339,7 +369,13 @@ export default function App() {
             st.closedTrades,
             st.events,
             false,
-            st.priceChange24hPct
+            st.priceChange24hPct,
+            dataSourceRef.current === 'BINANCE_LIVE'
+              ? {
+                  candles1h: candles1hBySymbolRef.current[st.profile.symbol] ?? st.candles1h,
+                  candles4h: candles4hBySymbolRef.current[st.profile.symbol] ?? st.candles4h,
+                }
+              : undefined
           )
         )
       );
@@ -351,6 +387,9 @@ export default function App() {
   const pullCloudReadOnly = useCallback(async () => {
     if (cloudPullBusyRef.current) return;
     cloudPullBusyRef.current = true;
+    if (!isCloudLoadedRef.current) {
+      setCloudHydrationError(null);
+    }
     setCloudSyncStatus((prev) => ({
       ...prev,
       kind: isCloudLoadedRef.current ? 'SYNCING' : 'HYDRATING',
@@ -361,6 +400,9 @@ export default function App() {
       const pull = await pullPaperStateFromCloud(clientIdRef.current);
       if (!pull.ok) {
         // Keep isCloudLoadedRef unchanged (stays false if initial hydration failed -> writes stay locked!)
+        if (!isCloudLoadedRef.current) {
+          setCloudHydrationError(pull.status.detail ?? pull.status.label);
+        }
         setCloudSyncStatus(pull.status);
         return;
       }
@@ -373,6 +415,7 @@ export default function App() {
       // Unlock Hydration Lock ONLY after Supabase SELECT succeeded
       isCloudLoadedRef.current = true;
       setIsCloudLoaded(true);
+      setCloudHydrationError(null);
       setCloudSyncStatus({
         kind: 'SYNCED',
         label: '云端只读同步中',
@@ -503,7 +546,7 @@ export default function App() {
     [adoptCloudDoc, notifyNewAlerts, pushUiToast]
   );
 
-  // Helper: convert current scanner SymbolLiveState[] into MarketFeedInput[] (including latest 5m K-lines for wick TP/SL matching)
+  // Helper: convert current scanner SymbolLiveState[] into MarketFeedInput[] (including 5m wick bars + direct 1H/4H macro klines)
   const buildFeedsFromSymbols = useCallback(
     (states: SymbolLiveState[]): MarketFeedInput[] =>
       states.map((st) => {
@@ -521,14 +564,17 @@ export default function App() {
             st.profile.basePrice,
           candles15m: st.candles15m,
           candles5m,
+          candles1h: st.candles1h,
+          candles4h: st.candles4h,
           activeRegime: st.activeRegime,
         };
       }),
     []
   );
 
-  // Live Binance Scanner sync (every 20s) — strictly updates Scanner UI ONLY.
+  // Live Exchange Scanner sync (every 20s) via Vercel hkg1 proxy (`/api/market-bundle`) with Binance->OKX failover.
   // Rule 3: NEVER triggers auto paper trading or writes to Supabase on timer/render!
+  // Fallback guard: on error, NEVER generates fake signals or writes fallback placeholder prices to cloud!
   const syncBinanceLive = useCallback(async (): Promise<SymbolLiveState[] | null> => {
     setFeedStatus((prev) => ({
       ...prev,
@@ -537,9 +583,12 @@ export default function App() {
       error: null,
     }));
     try {
-      const bundle = await fetchBinancePerpBundle(SYMBOL_POOL, LIVE_HISTORY_BARS_15M);
+      const bundle = await fetchBrowserMarketBundle(SYMBOL_POOL, DEFAULT_LIVE_BARS_15M, {
+        includeMacro: true,
+        macroBars: DEFAULT_MACRO_CLOSED_BARS,
+      });
       if (bundle.syncedCount === 0) {
-        throw new Error('无法获取任何 Binance 永续标的');
+        throw new Error('无法获取任何 Binance / OKX 永续标的');
       }
       if (bundle.candles5mBySymbol) {
         candles5mBySymbolRef.current = {
@@ -547,21 +596,34 @@ export default function App() {
           ...bundle.candles5mBySymbol,
         };
       }
+      if (bundle.candles1hBySymbol) {
+        candles1hBySymbolRef.current = {
+          ...candles1hBySymbolRef.current,
+          ...bundle.candles1hBySymbol,
+        };
+      }
+      if (bundle.candles4hBySymbol) {
+        candles4hBySymbolRef.current = {
+          ...candles4hBySymbolRef.current,
+          ...bundle.candles4hBySymbol,
+        };
+      }
       const curCfg = configRef.current;
       const nextStates = SYMBOL_POOL.map((profile) => {
         const liveCandles = bundle.candlesBySymbol[profile.symbol];
         const prevSt = symbolStatesRef.current.find((s) => s.profile.symbol === profile.symbol);
         if (!liveCandles) {
+          // Never fabricate fake positions/signals for a missing symbol
           return (
             prevSt ??
             evaluateSymbolLiveState(
               profile,
-              generateMultiRegimeSeries(profile, 2400).slice(-LIVE_HISTORY_BARS_15M),
+              generateMultiRegimeSeries(profile, SIM_HISTORY_BARS_15M),
               curCfg,
               null,
               [],
               [],
-              true
+              false
             )
           );
         }
@@ -572,8 +634,12 @@ export default function App() {
           null,
           [],
           [],
-          true,
-          bundle.change24hBySymbol[profile.symbol]
+          false,
+          bundle.change24hBySymbol[profile.symbol],
+          {
+            candles1h: bundle.candles1hBySymbol?.[profile.symbol],
+            candles4h: bundle.candles4hBySymbol?.[profile.symbol],
+          }
         );
       });
       symbolStatesRef.current = nextStates;
@@ -584,6 +650,8 @@ export default function App() {
         lastSyncedAt: bundle.syncedAt,
         error: null,
         syncedSymbols: bundle.syncedCount,
+        exchangeSource: bundle.exchangeSource,
+        transport: bundle.transport,
       });
       return nextStates;
     } catch (err) {
@@ -757,7 +825,7 @@ export default function App() {
     [executeTargetedCloudWrite, pushUiToast]
   );
 
-  // Explicit manual "立即扫描实盘" button click (never triggered by timers!)
+  // Explicit manual "立即扫描实盘" button click (never triggered by timers, strictly blocked during simulated/fallback mode!)
   const handlePaperScanNow = useCallback(async () => {
     if (!isCloudLoadedRef.current) {
       pushUiToast(
@@ -768,30 +836,58 @@ export default function App() {
       );
       return;
     }
+    if (dataSourceRef.current !== 'BINANCE_LIVE') {
+      pushUiToast(
+        'FALLBACK_WRITE_BLOCKED',
+        '已拦截云端写入 (当前为模拟压测数据)',
+        '当前处于模拟压测模式（非实时行情），禁止基于模拟数据产生信号或写入云端模拟盘；请先切回「实盘」模式。',
+        'CRITICAL'
+      );
+      return;
+    }
     setPaperBusy('scan');
-    let list = symbolStatesRef.current;
+    let list: SymbolLiveState[] | null = null;
     try {
-      if (dataSource === 'BINANCE_LIVE') {
-        const fetched = await syncBinanceLive();
-        if (fetched && fetched.length > 0) {
-          list = fetched;
-        }
-      }
+      list = await syncBinanceLive();
     } finally {
       setPaperBusy(null);
     }
 
-    if (list.length === 0) return;
+    // Strict fallback guard: if live fetch failed, NEVER scan or write simulated placeholder prices to Supabase!
+    if (!list || list.length === 0) {
+      pushUiToast(
+        'FALLBACK_WRITE_BLOCKED',
+        '已拦截信号扫描与云端写入',
+        '实时行情同步失败，当前为模拟回退数据（非实时行情），已禁止产生开仓信号及向云端模拟盘写入任何成交或状态。',
+        'CRITICAL'
+      );
+      return;
+    }
+
     await executeTargetedCloudWrite('scan', (cur, ts) => {
       const feeds = buildFeedsFromSymbols(list);
       const res = runLocalPaperScanCycle(cur, feeds, configRef.current, ts);
       res.doc.updated_at = ts;
       return res.doc;
     });
-  }, [dataSource, syncBinanceLive, buildFeedsFromSymbols, executeTargetedCloudWrite, pushUiToast]);
+  }, [syncBinanceLive, buildFeedsFromSymbols, executeTargetedCloudWrite, pushUiToast]);
 
   const handleManualClosePaper = useCallback(
     (positionId: string) => {
+      const fs = feedStatusRef.current;
+      const fallbackBlocked =
+        dataSourceRef.current !== 'BINANCE_LIVE' ||
+        Boolean(fs.error) ||
+        fs.syncedSymbols === 0;
+      if (fallbackBlocked) {
+        pushUiToast(
+          'FALLBACK_WRITE_BLOCKED',
+          '已拦截手动平仓写入 (非实时行情)',
+          '当前行情处于模拟/回退状态，禁止使用模拟占位价格结算并写入云端模拟盘，请先恢复实时行情后重试。',
+          'CRITICAL'
+        );
+        return;
+      }
       void executeTargetedCloudWrite('manual-close', (cur, ts) => {
         const pos = cur.positions.find((p) => p.id === positionId);
         if (!pos) return null;
@@ -812,7 +908,7 @@ export default function App() {
         return doc;
       });
     },
-    [executeTargetedCloudWrite]
+    [executeTargetedCloudWrite, pushUiToast]
   );
 
   const handleSendTestAlert = useCallback(() => {
@@ -840,13 +936,27 @@ export default function App() {
   }, [executeTargetedCloudWrite]);
 
   const handleReplayRecent = useCallback(() => {
+    const fs = feedStatusRef.current;
+    const fallbackBlocked =
+      dataSourceRef.current !== 'BINANCE_LIVE' ||
+      Boolean(fs.error) ||
+      fs.syncedSymbols === 0;
+    if (fallbackBlocked) {
+      pushUiToast(
+        'FALLBACK_WRITE_BLOCKED',
+        '已拦截托管演练写入 (非实时行情)',
+        '当前行情处于模拟/回退状态，禁止基于假数据产生信号或写入云端模拟盘，请先恢复实时行情。',
+        'CRITICAL'
+      );
+      return;
+    }
     void executeTargetedCloudWrite('replay', (cur, ts) => {
       const feeds = buildFeedsFromSymbols(symbolStatesRef.current);
       const res = replayRecentLocalPaperWindow(cur, feeds, configRef.current, 96);
       res.doc.updated_at = ts;
       return res.doc;
     });
-  }, [buildFeedsFromSymbols, executeTargetedCloudWrite]);
+  }, [buildFeedsFromSymbols, executeTargetedCloudWrite, pushUiToast]);
 
   // ---------- Scanner & Parameter Controls (Local preview; explicit button saves to cloud!) ----------
 
@@ -855,7 +965,7 @@ export default function App() {
     setIsPlaying(false);
     if (nextMode === 'SIMULATED') {
       stepCountRef.current = 0;
-      const simStates = buildSimulatedScannerStates(configRef.current);
+      const simStates = buildSimulatedScannerStates(configRef.current, true);
       symbolStatesRef.current = simStates;
       setSymbolStates(simStates);
       setFeedStatus({
@@ -882,7 +992,13 @@ export default function App() {
           st.closedTrades,
           st.events,
           false,
-          st.priceChange24hPct
+          st.priceChange24hPct,
+          dataSourceRef.current === 'BINANCE_LIVE'
+            ? {
+                candles1h: candles1hBySymbolRef.current[st.profile.symbol] ?? st.candles1h,
+                candles4h: candles4hBySymbolRef.current[st.profile.symbol] ?? st.candles4h,
+              }
+            : undefined
         )
       )
     );
@@ -944,12 +1060,12 @@ export default function App() {
               isTarget ? shockTarget.kind : undefined
             );
             candles15m.push(nextCandle);
-            if (candles15m.length > LIVE_HISTORY_BARS_15M + 120) {
-              candles15m = candles15m.slice(-LIVE_HISTORY_BARS_15M);
+            if (candles15m.length > SIM_HISTORY_BARS_15M + 128) {
+              candles15m = candles15m.slice(-SIM_HISTORY_BARS_15M);
             }
 
-            const candles1h = aggregateCandles(candles15m, 4);
-            const candles4h = aggregateCandles(candles15m, 16);
+            const candles1h = aggregateCandles(candles15m, 4, { dropIncomplete: true });
+            const candles4h = aggregateCandles(candles15m, 16, { dropIncomplete: true });
             const macroCandles = curCfg.macroTimeframe === '4H' ? candles4h : candles1h;
             const { snapshots } = evaluateRegimeSeries(
               st.profile.symbol,
@@ -957,7 +1073,16 @@ export default function App() {
               macroCandles,
               curCfg
             );
-            const latestSnap = snapshots[snapshots.length - 1];
+            const latestSnap =
+              snapshots[snapshots.length - 1] ??
+              createInsufficientDataSnapshot(
+                st.profile.symbol,
+                curCfg.macroTimeframe,
+                nextCandle.timestamp,
+                curCfg,
+                undefined,
+                macroCandles.length
+              );
             const microSeries = computeMicroIndicatorsSeries(
               candles15m.slice(-90),
               curCfg.breakoutLookbackBars
@@ -1028,7 +1153,7 @@ export default function App() {
   const handleResetSim = useCallback(() => {
     setIsPlaying(false);
     stepCountRef.current = 0;
-    const simStates = buildSimulatedScannerStates(configRef.current);
+    const simStates = buildSimulatedScannerStates(configRef.current, true);
     symbolStatesRef.current = simStates;
     setSymbolStates(simStates);
   }, []);
@@ -1052,6 +1177,7 @@ export default function App() {
         dataSource={dataSource}
         onChangeDataSource={handleChangeDataSource}
         feedStatus={feedStatus}
+        isNonLiveData={isNonLiveData}
         onRefreshLive={() => void syncBinanceLive()}
         isPlaying={isPlaying}
         onTogglePlay={() => setIsPlaying((p) => !p)}
@@ -1066,10 +1192,64 @@ export default function App() {
         paperError={null}
         paperBusy={paperBusy !== null}
         isCloudLoaded={isCloudLoaded}
+        cloudHydrationError={cloudHydrationError}
         onToggleAutoPaper={handleToggleAutoPaper}
         cloudSyncStatus={cloudSyncStatus}
         onSyncNow={() => void pullCloudReadOnly()}
       />
+
+      {/* Persistent Prominent Non-Live / Fallback Warning Banner */}
+      {isNonLiveData && (
+        <div
+          data-testid="simulated-data-banner"
+          className={`border-b px-4 lg:px-6 py-2.5 text-xs ${
+            feedStatus.error
+              ? 'bg-rose-950/85 border-rose-500/50 text-rose-100'
+              : 'bg-amber-950/80 border-amber-500/45 text-amber-100'
+          }`}
+        >
+          <div className="max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle
+                className={`w-4 h-4 shrink-0 ${
+                  feedStatus.error ? 'text-rose-400' : 'text-amber-400'
+                }`}
+              />
+              <span className="font-bold whitespace-nowrap">
+                当前为模拟数据，非实时行情
+              </span>
+              <span className="opacity-90 truncate sm:whitespace-normal">
+                {feedStatus.error
+                  ? `实时行情同步失败（${feedStatus.error}），已回退至本地基准占位行情，且已自动禁止基于模拟数据产生开仓信号或向云端模拟盘写入任何成交与状态。`
+                  : dataSource === 'SIMULATED'
+                    ? '当前处于多态压力测试模式，仅供状态机演示与冲击压测，不会写入云端模拟盘。'
+                    : '正在连接实盘行情接口，当前暂展示基准占位数据（已禁止信号与写入）。'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {dataSource === 'SIMULATED' ? (
+                <button
+                  type="button"
+                  onClick={() => handleChangeDataSource('BINANCE_LIVE')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30 font-semibold cursor-pointer"
+                >
+                  切回实盘行情
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void syncBinanceLive()}
+                  disabled={feedStatus.loading}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/10 border border-white/25 hover:bg-white/20 font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3 h-3 ${feedStatus.loading ? 'animate-spin' : ''}`} />
+                  <span>{feedStatus.loading ? '重连中...' : '重试实时行情'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Floating Live Alert Toasts */}
       {toastAlerts.length > 0 && (
@@ -1115,6 +1295,7 @@ export default function App() {
                   onSelectSymbol={setSelectedSymbol}
                   config={config}
                   feedStatus={feedStatus}
+                  isNonLiveData={isNonLiveData}
                   onRefreshLive={() => void syncBinanceLive()}
                   paperState={paperState}
                   onOpenPaperTab={() => setActiveTab('paper')}
@@ -1145,6 +1326,8 @@ export default function App() {
                 backendError={null}
                 busyAction={paperBusy}
                 isCloudLoaded={isCloudLoaded}
+                cloudHydrationError={cloudHydrationError}
+                isNonLiveData={isNonLiveData}
                 signalTimeframe={config.signalTimeframe || '15m'}
                 cloudSyncStatus={cloudSyncStatus}
                 onSyncNow={() => void pullCloudReadOnly()}

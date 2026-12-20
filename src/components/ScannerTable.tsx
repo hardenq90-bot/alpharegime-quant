@@ -4,7 +4,6 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Bot,
-  Lock,
   Search,
   ShieldCheck,
   Wallet,
@@ -21,6 +20,7 @@ interface ScannerTableProps {
   onSelectSymbol: (symbol: string) => void;
   config: EngineConfig;
   feedStatus: LiveFeedStatus;
+  isNonLiveData: boolean;
   onRefreshLive: () => void;
   paperState: PaperStateResponse | null;
   onOpenPaperTab: () => void;
@@ -32,6 +32,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
   onSelectSymbol,
   config,
   feedStatus,
+  isNonLiveData,
   onRefreshLive,
   paperState,
   onOpenPaperTab,
@@ -115,6 +116,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
       EXTREME_SENTIMENT: 0,
       TRENDING: 0,
       RANGING: 0,
+      INSUFFICIENT_DATA: 0,
     };
     for (const s of symbols) {
       c[s.activeRegime.regime]++;
@@ -144,8 +146,8 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
   }> = [
     {
       key: 'HIGH_VOLATILITY',
-      title: '高危波动 · 熔断锁仓',
-      subtitle: `振幅>${config.highVolBarAtrMult}×ATR 或 比值>${config.highVolAtrRatio}`,
+      title: '高危波动 · 波动预警',
+      subtitle: `振幅>${config.highVolBarAtrMult}×ATR 或 比值>${config.highVolAtrRatio} · 主引擎不锁仓`,
       count: counts.HIGH_VOLATILITY,
       border: 'border-rose-500/35 hover:border-rose-500/60',
       text: 'text-rose-400',
@@ -153,7 +155,9 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
     },
     {
       key: 'EXTREME_SENTIMENT',
-      title: '极端情绪 · 反转≤10%保证金',
+      title: config.enableExtremeReversal
+        ? '极端情绪 · 反转≤10%保证金'
+        : '极端情绪 · 情绪预警(反转关)',
       subtitle: `|费率|>${(config.fundingRateThreshold * 100).toFixed(2)}% + RSI极值/背离`,
       count: counts.EXTREME_SENTIMENT,
       border: 'border-purple-500/35 hover:border-purple-500/60',
@@ -163,7 +167,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
     {
       key: 'TRENDING',
       title: '单边趋势 · 放量突破',
-      subtitle: `ADX>${config.adxTrendThreshold} (退<${config.adxRangeThreshold}) · 防抖${config.trendDebounceBars}根`,
+      subtitle: `ADX>${config.adxTrendThreshold} (退<${config.adxRangeThreshold}) · EMA20/60排列 · 防抖${config.trendDebounceBars}根`,
       count: counts.TRENDING,
       border: 'border-emerald-500/35 hover:border-emerald-500/60',
       text: 'text-emerald-300',
@@ -171,8 +175,8 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
     },
     {
       key: 'RANGING',
-      title: '宽幅震荡 · 空仓观望',
-      subtitle: `ADX<${config.adxRangeThreshold} · 震荡空仓 / 放量突破顺均线直通`,
+      title: '宽幅震荡 · 仅顺势突破',
+      subtitle: `ADX<${config.adxRangeThreshold} · 不做回归 / 顺 EMA20/50 突破直通`,
       count: counts.RANGING,
       border: 'border-amber-500/30 hover:border-amber-500/55',
       text: 'text-amber-300',
@@ -296,20 +300,29 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
           />
           {feedStatus.error ? (
             <span>
-              Binance 实盘同步失败（{feedStatus.error}），已自动回退至基准行情，可点击重试。
+              <strong>当前为模拟数据，非实时行情</strong>：实盘同步失败（{feedStatus.error}），已回退至本地基准行情且禁止信号与云端写入，可点击重试。
             </span>
-          ) : feedStatus.mode === 'BINANCE_LIVE' ? (
+          ) : feedStatus.mode === 'BINANCE_LIVE' && feedStatus.syncedSymbols > 0 ? (
             <span>
-              <strong>Binance USDT-M 永续实盘行情已接入</strong>（{feedStatus.syncedSymbols}/
-              {symbols.length} 标的实时 K线 / 资金费率 / OI
+              <strong>
+                {feedStatus.exchangeSource === 'OKX_FALLBACK'
+                  ? 'OKX USDT-M 永续实盘行情已接入（备用源）'
+                  : 'Binance USDT-M 永续实盘行情已接入'}
+              </strong>
+              （{feedStatus.syncedSymbols}/{symbols.length} 标的 15m/1H/4H K线 / 资金费率 / OI
+              {feedStatus.transport === 'SERVER_PROXY' ? ' · 服务端代理' : ' · 直连'}
               {feedStatus.lastSyncedAt
                 ? ` · 同步于 ${new Date(feedStatus.lastSyncedAt).toLocaleTimeString('zh-CN', { hour12: false })}`
                 : ' · 正在同步...'}
               ）
             </span>
+          ) : feedStatus.mode === 'BINANCE_LIVE' ? (
+            <span>
+              <strong>正在连接实盘行情...</strong> 当前暂以本地基准占位数据预渲染（非实时行情，已禁止写入）。
+            </span>
           ) : (
             <span>
-              <strong>多态压力测试模拟盘</strong>：覆盖红/紫/绿蓝/黄 4 种市场状态以方便压测状态机与冲击注入，可随时在右上角切回「实盘」。
+              <strong>当前为模拟数据，非实时行情（多态压力测试模式）</strong>：覆盖红/紫/绿蓝/黄 4 种市场状态以方便压测状态机与冲击注入，可随时切回「实盘」。
             </span>
           )}
         </div>
@@ -319,7 +332,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
             onClick={onRefreshLive}
             className="px-2.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 hover:bg-rose-500/30 cursor-pointer"
           >
-            重新连接 Binance
+            重新连接实盘行情
           </button>
         )}
       </div>
@@ -358,13 +371,29 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
       <div className="bg-[#0d121c] border border-slate-800/90 rounded-xl overflow-hidden">
         {/* Table Toolbar */}
         <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-[#101624]">
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="text-sm font-bold text-slate-100">
-              USDT 永续合约标的池 · 实时状态扫描台
+              {isNonLiveData
+                ? 'USDT 永续合约标的池 · 模拟基准状态扫描台（非实时）'
+                : 'USDT 永续合约标的池 · 实时状态扫描台'}
             </h2>
-            <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
-              大周期 {config.macroTimeframe} → 执行 15m
+            <span
+              className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700"
+              title="大周期状态判定使用 EMA20/60 多空排列；执行周期放量突破方向过滤使用大周期 EMA20/50"
+            >
+              状态判定 {config.macroTimeframe} (EMA20/60) → 突破执行 {config.signalTimeframe || '15m'} (EMA20/50)
             </span>
+            {counts.INSUFFICIENT_DATA > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setRegimeFilter(regimeFilter === 'INSUFFICIENT_DATA' ? 'ALL' : 'INSUFFICIENT_DATA')
+                }
+                className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-600 hover:bg-slate-700 cursor-pointer"
+              >
+                数据不足: {counts.INSUFFICIENT_DATA}
+              </button>
+            )}
             {poolSummary.openCount > 0 && (
               <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
                 共享资金池持仓: {poolSummary.openCount} / 不限
@@ -400,13 +429,18 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-800/90 text-[11px] font-semibold text-slate-400 uppercase tracking-wider bg-[#0b1019] whitespace-nowrap">
-                <th className="py-2.5 px-4">永续合约 / 最新价</th>
+                <th className="py-2.5 px-4">永续合约 / {isNonLiveData ? '基准价 (24h涨跌)' : '最新价 (24h涨跌)'}</th>
                 <th className="py-2.5 px-3">当前行情状态</th>
-                <th className="py-2.5 px-3">当前激活策略</th>
-                <th className="py-2.5 px-3 text-right">ADX(14) & EMA排列</th>
+                <th className="py-2.5 px-3">当前主引擎动作</th>
+                <th
+                  className="py-2.5 px-3 text-right"
+                  title="大周期状态判定使用 ADX(14) + EMA20/60 排列；放量突破方向过滤使用大周期 EMA20/50"
+                >
+                  ADX(14) &amp; EMA20/60排列
+                </th>
                 <th className="py-2.5 px-3 text-right">ATR 波动 / 振幅</th>
                 <th className="py-2.5 px-3 text-right">RSI(14) / %B</th>
-                <th className="py-2.5 px-3 text-right">资金费率 & OI变化</th>
+                <th className="py-2.5 px-3 text-right">资金费率 &amp; OI变化</th>
                 <th className="py-2.5 px-4 text-right">逐仓占用保证金与持仓状态</th>
               </tr>
             </thead>
@@ -491,8 +525,26 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                 }
 
                 const isFundingHigh = Math.abs(ind.fundingRate) > config.fundingRateThreshold;
-                const isBarSpike = ind.barRangeAtrMult > config.highVolBarAtrMult;
-                const isAtrRatioHigh = ind.atrRatio > config.highVolAtrRatio;
+                const isBarSpike =
+                  Number.isFinite(ind.barRangeAtrMult) &&
+                  ind.barRangeAtrMult > config.highVolBarAtrMult;
+                const isAtrRatioHigh =
+                  Number.isFinite(ind.atrRatio) && ind.atrRatio > config.highVolAtrRatio;
+                const isInsufficient = snap.regime === 'INSUFFICIENT_DATA';
+                const otherRegimeSnap =
+                  config.macroTimeframe === '1H' ? item.regime4h : item.regime1h;
+                const otherRegimeShort =
+                  otherRegimeSnap.regime === 'INSUFFICIENT_DATA'
+                    ? '数据不足'
+                    : otherRegimeSnap.regime === 'HIGH_VOLATILITY'
+                      ? '高危'
+                      : otherRegimeSnap.regime === 'EXTREME_SENTIMENT'
+                        ? '极端情绪'
+                        : otherRegimeSnap.regime === 'TRENDING'
+                          ? otherRegimeSnap.trendDirection === 'BEAR'
+                            ? '空头趋势'
+                            : '多头趋势'
+                          : '震荡';
 
                 return (
                   <tr
@@ -517,29 +569,26 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                             <span className="font-bold text-slate-100 font-mono-num">
                               {item.profile.symbol}
                             </span>
-                            {snap.entryLocked && (
-                              <Lock
-                                className="w-3 h-3 text-rose-400"
-                                aria-label="高危锁仓禁止开新单"
-                              />
-                            )}
                           </div>
                           <div className="flex items-center gap-1.5 mt-0.5 font-mono-num">
                             <span className="text-slate-200 font-medium">
-                              ${formatPrice(lastBar.close)}
+                              ${formatPrice(lastBar.close, item.profile.symbol)}
                             </span>
                             <span
-                              className={`text-[11px] flex items-center ${
+                              title="24小时涨跌幅"
+                              className={`text-[11px] inline-flex items-center gap-0.5 whitespace-nowrap ${
                                 item.priceChange24hPct >= 0
                                   ? 'text-emerald-400'
                                   : 'text-rose-400'
                               }`}
                             >
+                              <span className="text-[10px] text-slate-500 font-sans">24h</span>
                               {item.priceChange24hPct >= 0 ? (
                                 <ArrowUpRight className="w-3 h-3" />
                               ) : (
                                 <ArrowDownRight className="w-3 h-3" />
                               )}
+                              {item.priceChange24hPct >= 0 ? '+' : '-'}
                               {Math.abs(item.priceChange24hPct).toFixed(2)}%
                             </span>
                           </div>
@@ -559,50 +608,46 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                           debounceRequired={snap.debounceProgress.required}
                         />
                         <span className="text-[10px] font-mono-num text-slate-400 whitespace-nowrap">
-                          {item.regime1h.regime === item.regime4h.regime
-                            ? '1H/4H 同态共振'
-                            : `另一周期(${config.macroTimeframe === '1H' ? '4H' : '1H'}): ${
-                                (config.macroTimeframe === '1H'
-                                  ? item.regime4h
-                                  : item.regime1h
-                                ).regime === 'HIGH_VOLATILITY'
-                                  ? '高危'
-                                  : (config.macroTimeframe === '1H'
-                                        ? item.regime4h
-                                        : item.regime1h
-                                      ).regime === 'EXTREME_SENTIMENT'
-                                    ? '极端情绪'
-                                    : (config.macroTimeframe === '1H'
-                                          ? item.regime4h
-                                          : item.regime1h
-                                        ).regime === 'TRENDING'
-                                      ? '趋势'
-                                      : '震荡'
-                              }`}
+                          {item.regime1h.regime === 'INSUFFICIENT_DATA' &&
+                          item.regime4h.regime === 'INSUFFICIENT_DATA'
+                            ? '1H/4H 数据不足'
+                            : item.regime1h.regime === item.regime4h.regime &&
+                                item.regime1h.regime !== 'INSUFFICIENT_DATA'
+                              ? '1H/4H 同态共振'
+                              : `另一周期(${config.macroTimeframe === '1H' ? '4H' : '1H'}): ${otherRegimeShort}`}
                         </span>
                       </div>
                     </td>
 
-                    {/* Active Routed Strategy */}
+                    {/* Active Primary Engine Action */}
                     <td className="py-3 px-3">
-                      <StrategyPill strategy={snap.activeStrategy} />
+                      <StrategyPill
+                        strategy={snap.activeStrategy}
+                        regime={snap.regime}
+                        enableExtremeReversal={config.enableExtremeReversal}
+                        signalTimeframe={config.signalTimeframe || '15m'}
+                      />
                     </td>
 
                     {/* ADX & EMA20/60 */}
                     <td className="py-3 px-3 text-right font-mono-num whitespace-nowrap">
                       <div
                         className={`font-semibold ${
-                          ind.adx14 > config.adxTrendThreshold
-                            ? 'text-emerald-300'
-                            : ind.adx14 < config.adxRangeThreshold
-                              ? 'text-amber-300'
-                              : 'text-slate-300'
+                          isInsufficient || !Number.isFinite(ind.adx14)
+                            ? 'text-slate-500'
+                            : ind.adx14 > config.adxTrendThreshold
+                              ? 'text-emerald-300'
+                              : ind.adx14 < config.adxRangeThreshold
+                                ? 'text-amber-300'
+                                : 'text-slate-300'
                         }`}
                       >
-                        ADX {ind.adx14.toFixed(1)}
+                        ADX {Number.isFinite(ind.adx14) ? ind.adx14.toFixed(1) : '--'}
                       </div>
                       <div className="text-[11px] mt-0.5 text-slate-400">
-                        {ind.emaAlignment === 'BULL' ? (
+                        {isInsufficient || !Number.isFinite(ind.emaSpreadPct) ? (
+                          <span className="text-slate-500">EMA20/60 预热不足</span>
+                        ) : ind.emaAlignment === 'BULL' ? (
                           <span className="text-emerald-400">
                             多头 +{(ind.emaSpreadPct * 100).toFixed(2)}%
                           </span>
@@ -611,7 +656,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                             空头 {(ind.emaSpreadPct * 100).toFixed(2)}%
                           </span>
                         ) : (
-                          <span>EMA 纠缠</span>
+                          <span>EMA20/60 纠缠</span>
                         )}
                       </div>
                     </td>
@@ -620,17 +665,24 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                     <td className="py-3 px-3 text-right font-mono-num whitespace-nowrap">
                       <div
                         className={`font-semibold ${
-                          isAtrRatioHigh ? 'text-rose-400' : 'text-slate-200'
+                          isAtrRatioHigh
+                            ? 'text-rose-400'
+                            : Number.isFinite(ind.atrRatio)
+                              ? 'text-slate-200'
+                              : 'text-slate-500'
                         }`}
                       >
-                        比值 {ind.atrRatio.toFixed(2)}×
+                        比值 {Number.isFinite(ind.atrRatio) ? `${ind.atrRatio.toFixed(2)}×` : '--'}
                       </div>
                       <div
                         className={`text-[11px] mt-0.5 ${
                           isBarSpike ? 'text-rose-400 font-semibold' : 'text-slate-400'
                         }`}
                       >
-                        振幅 {ind.barRangeAtrMult.toFixed(2)}×ATR
+                        振幅{' '}
+                        {Number.isFinite(ind.barRangeAtrMult)
+                          ? `${ind.barRangeAtrMult.toFixed(2)}×ATR`
+                          : '--'}
                       </div>
                     </td>
 
@@ -639,14 +691,14 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                       <div className="flex items-center justify-end gap-1">
                         <span
                           className={`font-semibold ${
-                            ind.rsi14 > config.rsiOverbought
-                              ? 'text-purple-300'
-                              : ind.rsi14 < config.rsiOversold
+                            !Number.isFinite(ind.rsi14)
+                              ? 'text-slate-500'
+                              : ind.rsi14 > config.rsiOverbought || ind.rsi14 < config.rsiOversold
                                 ? 'text-purple-300'
                                 : 'text-slate-200'
                           }`}
                         >
-                          {ind.rsi14.toFixed(1)}
+                          {Number.isFinite(ind.rsi14) ? ind.rsi14.toFixed(1) : '--'}
                         </span>
                         {ind.rsiDivergence !== 'NONE' && (
                           <span className="text-[10px] px-1 rounded bg-purple-500/25 text-purple-200 whitespace-nowrap">
@@ -655,7 +707,10 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                         )}
                       </div>
                       <div className="text-[11px] mt-0.5 text-slate-400">
-                        %B {(ind.bollinger.percentB * 100).toFixed(0)}%
+                        %B{' '}
+                        {Number.isFinite(ind.bollinger.percentB)
+                          ? `${(ind.bollinger.percentB * 100).toFixed(0)}%`
+                          : '--'}
                       </div>
                     </td>
 
@@ -724,7 +779,7 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                                         : 'text-slate-400'
                               }`}
                             >
-                              SL ${formatPrice(displayPos.currentStopLoss)}
+                              SL ${formatPrice(displayPos.currentStopLoss, item.profile.symbol)}
                             </span>
                             {displayPos.protectionStage === 'TRAILING_2R' ? (
                               <span className="font-sans px-1 rounded bg-violet-500/20 text-violet-300">
@@ -757,14 +812,13 @@ export const ScannerTable: React.FC<ScannerTableProps> = ({
                             )}
                           </div>
                         </div>
-                      ) : snap.entryLocked ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] text-rose-400/90 font-medium whitespace-nowrap">
-                          <Lock className="w-3 h-3" />
-                          已锁定禁开单
+                      ) : isInsufficient ? (
+                        <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                          数据不足 · 暂不开仓
                         </span>
                       ) : (
                         <span className="text-[11px] text-slate-500 whitespace-nowrap">
-                          空仓等待 15m 信号
+                          空仓等待 {config.signalTimeframe || '15m'} 信号
                         </span>
                       )}
                     </td>

@@ -16,7 +16,11 @@
  * 5. Guarded write back to Supabase (with pre-write Anti-Overwrite Guard + mid-run reset/settings reconciliation).
  */
 
-import { fetchPerpBundleWithFailover } from '../src/engine/binanceFeed.ts';
+import {
+  DEFAULT_LIVE_BARS_15M,
+  DEFAULT_MACRO_CLOSED_BARS,
+  fetchPerpBundleWithFailover,
+} from '../src/engine/binanceFeed.ts';
 import { getSignalGroupSize } from '../src/engine/indicators.ts';
 import {
   buildPaperStateResponse,
@@ -147,9 +151,13 @@ async function main(): Promise<void> {
   const engineCfg = { ...DEFAULT_ENGINE_CONFIG, ...doc.engine_config };
 
   // Step 2: Pull live perpetual futures market data (Binance primary, OKX automatic failover)
+  // Directly fetches >= 300 closed 1H and 4H klines (eliminating the legacy 960x15m -> 60x4H truncation!)
   const sigGroupSize = getSignalGroupSize(engineCfg.signalTimeframe);
-  const barsNeeded = Math.max(engineCfg.macroTimeframe === '4H' ? 960 : 360, sigGroupSize * 90);
-  const marketBundle = await fetchPerpBundleWithFailover(SYMBOL_POOL, barsNeeded);
+  const bars15mNeeded = Math.max(DEFAULT_LIVE_BARS_15M, sigGroupSize * 96);
+  const marketBundle = await fetchPerpBundleWithFailover(SYMBOL_POOL, bars15mNeeded, {
+    includeMacro: true,
+    macroBars: DEFAULT_MACRO_CLOSED_BARS,
+  });
   if (marketBundle.syncedCount === 0) {
     throw new Error('Unable to fetch live market klines from both Binance and OKX.');
   }
@@ -164,11 +172,17 @@ async function main(): Promise<void> {
 
   const feeds: MarketFeedInput[] = [];
   let synced5mCount = 0;
+  let min1hBars = Infinity;
+  let min4hBars = Infinity;
   for (const profile of SYMBOL_POOL) {
     const candles15m = marketBundle.candlesBySymbol[profile.symbol];
     if (!candles15m || candles15m.length < 60) continue;
     const candles5m = marketBundle.candles5mBySymbol?.[profile.symbol];
+    const candles1h = marketBundle.candles1hBySymbol?.[profile.symbol];
+    const candles4h = marketBundle.candles4hBySymbol?.[profile.symbol];
     if (candles5m && candles5m.length > 0) synced5mCount++;
+    if (candles1h) min1hBars = Math.min(min1hBars, candles1h.length);
+    if (candles4h) min4hBars = Math.min(min4hBars, candles4h.length);
     const latest5mClose =
       candles5m && candles5m.length > 0 ? candles5m[candles5m.length - 1].close : undefined;
     feeds.push({
@@ -176,10 +190,13 @@ async function main(): Promise<void> {
       markPrice: latest5mClose ?? candles15m[candles15m.length - 1].close,
       candles15m,
       candles5m,
+      candles1h,
+      candles4h,
     });
   }
   console.log(
-    `[Step 2b] 5m K-line wick matching feed ready: ${synced5mCount}/${feeds.length} symbols (同5m K线双触保守优先止损)`
+    `[Step 2b] 5m K-line wick matching feed ready: ${synced5mCount}/${feeds.length} symbols | ` +
+      `Direct closed macro bars: 1H min=${Number.isFinite(min1hBars) ? min1hBars : 0}, 4H min=${Number.isFinite(min4hBars) ? min4hBars : 0}`
   );
 
   // Step 3: Execute one complete Regime Detection + Risk Check + Position Monitoring + Auto Entry cycle

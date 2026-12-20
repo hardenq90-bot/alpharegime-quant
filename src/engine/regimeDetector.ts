@@ -37,6 +37,7 @@ export function mapRegimeToStrategy(
     case 'TRENDING':
       return 'BREAKOUT_MOMENTUM';
     case 'RANGING':
+    case 'INSUFFICIENT_DATA':
       return 'CASH_FLAT';
   }
 }
@@ -53,6 +54,8 @@ export function getRegimeLabel(regime: MarketRegime, trendDirection: TrendDirect
       return '单边趋势';
     case 'RANGING':
       return '宽幅震荡';
+    case 'INSUFFICIENT_DATA':
+      return '数据不足';
   }
 }
 
@@ -81,6 +84,119 @@ export function getStrategyLabel(strategy: StrategyId): string {
  *    Entry requires ADX(14) > 25 AND clear EMA20/EMA60 bull/bear alignment.
  * 4. RANGING: ADX(14) < 20 (or neutral pre-confirmation state) with no higher priority triggers.
  */
+export function createInsufficientDataSnapshot(
+  symbol: string,
+  timeframe: MacroTimeframe,
+  timestamp = 0,
+  config: EngineConfig,
+  indicators?: MacroIndicators,
+  barCount = 0
+): RegimeSnapshot {
+  const debounceRequired = Math.max(1, Math.round(config.trendDebounceBars));
+  const ind: MacroIndicators = indicators ?? {
+    timestamp,
+    open: NaN,
+    high: NaN,
+    low: NaN,
+    close: NaN,
+    volume: 0,
+    adx14: NaN,
+    plusDI14: NaN,
+    minusDI14: NaN,
+    ema20: NaN,
+    ema50: NaN,
+    ema60: NaN,
+    emaSpreadPct: NaN,
+    emaAlignment: 'NONE',
+    atr14: NaN,
+    atr20: NaN,
+    atr60: NaN,
+    atrRatio: NaN,
+    barRange: NaN,
+    barRangeAtrMult: NaN,
+    bollinger: {
+      upper: NaN,
+      middle: NaN,
+      lower: NaN,
+      stdDev: NaN,
+      bandwidth: NaN,
+      percentB: NaN,
+    },
+    rsi14: NaN,
+    rsiDivergence: 'NONE',
+    fundingRate: 0,
+    openInterest: 0,
+    oiChangeRate: 0,
+    warmupComplete: false,
+  };
+  const state: RegimeMachineState = {
+    currentRegime: 'INSUFFICIENT_DATA',
+    trendDirection: 'NONE',
+    sentimentBias: 'NEUTRAL',
+    trendConfirmCount: 0,
+    pendingTrendDirection: 'NONE',
+    barsInCurrentRegime: 1,
+    lastRegimeChangeTs: timestamp,
+  };
+  const detailHint =
+    barCount > 0
+      ? `当前仅有 ${barCount} 根已收盘 ${timeframe} K线，不足 60 根无法完成 EMA60 / ATR60 预热`
+      : `当前已收盘 ${timeframe} K线不足 60 根，EMA60 / ATR60 预热未完成`;
+
+  return {
+    symbol,
+    timeframe,
+    timestamp,
+    regime: 'INSUFFICIENT_DATA',
+    activeStrategy: 'CASH_FLAT',
+    entryLocked: false,
+    positionSizeMultiplier: 1.0,
+    trendDirection: 'NONE',
+    sentimentBias: 'NEUTRAL',
+    hysteresisActive: false,
+    debounceProgress: {
+      current: 0,
+      required: debounceRequired,
+      pendingDirection: 'NONE',
+    },
+    triggerReason: `数据不足：${detailHint}`,
+    ruleChecks: [
+      {
+        priority: 1,
+        regime: 'HIGH_VOLATILITY',
+        label: 'P1 高危波动 (波动预警 · 主引擎不锁仓)',
+        triggered: false,
+        detail: 'ATR60 预热未完成，暂不判定',
+      },
+      {
+        priority: 2,
+        regime: 'EXTREME_SENTIMENT',
+        label: config.enableExtremeReversal
+          ? 'P2 极端情绪 (可选反转已开启 · 50%轻仓)'
+          : 'P2 极端情绪 (反转开关默认关闭)',
+        triggered: false,
+        detail: '指标预热未完成，暂不判定',
+      },
+      {
+        priority: 3,
+        regime: 'TRENDING',
+        label: `P3 单边趋势 (EMA20/60 状态排列 · 防抖${debounceRequired}根)`,
+        triggered: false,
+        detail: 'EMA60 / ADX14 预热未完成，暂不判定',
+      },
+      {
+        priority: 4,
+        regime: 'RANGING',
+        label: 'P4 宽幅震荡 (默认观望 · 顺 EMA20/50 突破过滤直通)',
+        triggered: false,
+        detail: '指标预热未完成，标为数据不足（不归类为震荡）',
+      },
+    ],
+    indicators: ind,
+    state,
+  };
+}
+
 export function evaluateRegimeBar(
   symbol: string,
   timeframe: MacroTimeframe,
@@ -90,7 +206,27 @@ export function evaluateRegimeBar(
 ): RegimeSnapshot {
   const debounceRequired = Math.max(1, Math.round(config.trendDebounceBars));
 
-  // Priority 1: High Volatility (Zero-Delay Circuit Breaker)
+  // Strict indicator warmup guard: NEVER fabricate EMA60/ATR60 from close price and misclassify as RANGING
+  const hasCoreIndicators =
+    indicators.warmupComplete !== false &&
+    Number.isFinite(indicators.ema20) &&
+    Number.isFinite(indicators.ema60) &&
+    Number.isFinite(indicators.atr14) &&
+    Number.isFinite(indicators.atr20) &&
+    Number.isFinite(indicators.atr60) &&
+    Number.isFinite(indicators.adx14);
+
+  if (!hasCoreIndicators) {
+    return createInsufficientDataSnapshot(
+      symbol,
+      timeframe,
+      indicators.timestamp,
+      config,
+      indicators
+    );
+  }
+
+  // Priority 1: High Volatility (Zero-Delay Volatility Alert; lockdown active only in Backtest DYNAMIC_ROUTER)
   const barSpike = indicators.barRangeAtrMult > config.highVolBarAtrMult;
   const atrRatioSpike = indicators.atrRatio > config.highVolAtrRatio;
   const isHighVol = barSpike || atrRatioSpike;
@@ -146,7 +282,7 @@ export function evaluateRegimeBar(
         `ATR(20)/ATR(60) = ${indicators.atrRatio.toFixed(2)} > ${config.highVolAtrRatio.toFixed(2)}`
       );
     }
-    triggerReason = `【零延迟熔断】${reasons.join(' 且 ')}`;
+    triggerReason = `【波动预警】${reasons.join(' 且 ')}`;
   } else if (isExtremeSentiment) {
     // Priority 2 wins over Trend and Range
     nextRegime = 'EXTREME_SENTIMENT';
@@ -283,7 +419,7 @@ export function evaluateRegimeBar(
     {
       priority: 1,
       regime: 'HIGH_VOLATILITY',
-      label: 'P1 高危波动 (零延迟熔断)',
+      label: 'P1 高危波动 (波动预警 · 主引擎不锁仓/不收紧)',
       triggered: isHighVol,
       detail: `振幅 ${indicators.barRangeAtrMult.toFixed(2)}×ATR (阈值>${config.highVolBarAtrMult.toFixed(1)}×) | ATR20/60=${indicators.atrRatio.toFixed(2)} (阈值>${config.highVolAtrRatio.toFixed(2)})`,
     },
@@ -292,23 +428,23 @@ export function evaluateRegimeBar(
       regime: 'EXTREME_SENTIMENT',
       label: config.enableExtremeReversal
         ? 'P2 极端情绪 (可选反转已开启 · 50%轻仓)'
-        : 'P2 极端情绪 (反转开关默认关闭)',
+        : 'P2 极端情绪 (反转模块已关闭 · 仅情绪预警)',
       triggered: !isHighVol && isExtremeSentiment,
       detail: `|费率|=${(absFunding * 100).toFixed(4)}% (阈值>${(config.fundingRateThreshold * 100).toFixed(2)}%) | RSI=${indicators.rsi14.toFixed(1)} | 背离=${indicators.rsiDivergence === 'NONE' ? '无' : indicators.rsiDivergence === 'BEARISH' ? '顶背离' : '底背离'}`,
     },
     {
       priority: 3,
       regime: 'TRENDING',
-      label: `P3 单边趋势 (防抖${debounceRequired}根 / ADX<${config.adxRangeThreshold}退出)`,
+      label: `P3 单边趋势 (EMA20/60 状态排列 · 防抖${debounceRequired}根 / ADX<${config.adxRangeThreshold}退出)`,
       triggered: nextRegime === 'TRENDING',
-      detail: `ADX=${indicators.adx14.toFixed(1)} (入>${config.adxTrendThreshold}/退<${config.adxRangeThreshold}) | EMA排列=${alignment === 'BULL' ? '多头' : alignment === 'BEAR' ? '空头' : '纠缠'} | 确认=${nextConfirmCount}/${debounceRequired}${hysteresisActive ? ' · 滞回维持' : ''}`,
+      detail: `ADX=${indicators.adx14.toFixed(1)} (入>${config.adxTrendThreshold}/退<${config.adxRangeThreshold}) | EMA20/60排列=${alignment === 'BULL' ? '多头' : alignment === 'BEAR' ? '空头' : '纠缠'} | 确认=${nextConfirmCount}/${debounceRequired}${hysteresisActive ? ' · 滞回维持' : ''}`,
     },
     {
       priority: 4,
       regime: 'RANGING',
-      label: 'P4 宽幅震荡 (空仓观望 · 顺均线放量突破直通)',
+      label: 'P4 宽幅震荡 (不逆势做均值回归 · 仅顺 EMA20/50 突破直通)',
       triggered: nextRegime === 'RANGING',
-      detail: `ADX=${indicators.adx14.toFixed(1)} | 默认空仓观望不逆势开单 · 强放量突破且 EMA20/50 顺向时零滞后直通`,
+      detail: `ADX=${indicators.adx14.toFixed(1)} | 震荡期不做均值回归 · 放量突破仍按大周期 EMA20/50 方向过滤执行`,
     },
   ];
 

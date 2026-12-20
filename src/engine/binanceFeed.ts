@@ -1,3 +1,4 @@
+import { trimClosedExchangeCandles } from './indicators.ts';
 import type { Candle, SymbolProfile } from './types.ts';
 
 export type DataSourceMode = 'BINANCE_LIVE' | 'SIMULATED';
@@ -8,6 +9,20 @@ export interface LiveFeedStatus {
   lastSyncedAt: number | null;
   error: string | null;
   syncedSymbols: number;
+  exchangeSource?: 'BINANCE' | 'OKX_FALLBACK';
+  transport?: 'SERVER_PROXY' | 'DIRECT';
+}
+
+export const DEFAULT_LIVE_BARS_15M = 400;
+export const DEFAULT_MACRO_CLOSED_BARS = 320; // >= 300 closed bars after dropping unclosed tail & first bar
+const ONE_HOUR_MS = 60 * 60 * 1000;
+const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
+
+export interface FetchBundleOptions {
+  /** Also fetch direct 1H & 4H klines (>= 300 closed bars each) for macro regime detection. Default true. */
+  includeMacro?: boolean;
+  /** Target minimum closed bars for 1H and 4H macro klines (default 320, guaranteed >= 300). */
+  macroBars?: number;
 }
 
 const BINANCE_FAPI_BASE = 'https://fapi.binance.com';
@@ -234,22 +249,31 @@ function parseSimpleBinanceKlines(
 export interface BinanceLiveBundle {
   candlesBySymbol: Record<string, Candle[]>;
   candles5mBySymbol?: Record<string, Candle[]>;
+  candles1hBySymbol?: Record<string, Candle[]>;
+  candles4hBySymbol?: Record<string, Candle[]>;
   change24hBySymbol: Record<string, number>;
   liveFundingBySymbol: Record<string, number>;
   syncedCount: number;
   failedSymbols: string[];
   syncedAt: number;
   exchangeSource?: 'BINANCE' | 'OKX_FALLBACK';
+  transport?: 'SERVER_PROXY' | 'DIRECT';
 }
 
 /**
- * Fetches real-time 15m OHLCV + real historical & live Funding Rates + Open Interest + 24h change
- * directly from Binance USDT-M Perpetual Futures public REST API (CORS ACAO: *).
+ * Fetches real-time 15m + 5m + direct closed 1H/4H (>= 300 bars each) OHLCV + real historical & live
+ * Funding Rates + Open Interest + 24h change from Binance USDT-M Perpetual Futures public REST API.
  */
 export async function fetchBinancePerpBundle(
   profiles: SymbolProfile[],
-  bars15m = 960 // 10 days = 960 x 15m = 240 x 1H = 60 x 4H (completes 4H ATR60/EMA60 warmup!)
+  bars15m = DEFAULT_LIVE_BARS_15M,
+  options: FetchBundleOptions = {}
 ): Promise<BinanceLiveBundle> {
+  const includeMacro = options.includeMacro !== false;
+  const targetMacroBars = Math.max(300, options.macroBars ?? DEFAULT_MACRO_CLOSED_BARS);
+  // Request +2 extra bars so after dropping the unclosed last bar and leading boundary bar we still have >= targetMacroBars closed bars
+  const macroFetchLimit = Math.min(1000, targetMacroBars + 2);
+
   const [premiumList, tickerList] = await Promise.all([
     fetchJsonWithTimeout<BinancePremiumIndex[]>(`${BINANCE_FAPI_BASE}/fapi/v1/premiumIndex`),
     fetchJsonWithTimeout<BinanceTicker24h[]>(`${BINANCE_FAPI_BASE}/fapi/v1/ticker/24hr`),
@@ -263,11 +287,17 @@ export async function fetchBinancePerpBundle(
 
   const candlesBySymbol: Record<string, Candle[]> = {};
   const candles5mBySymbol: Record<string, Candle[]> = {};
+  const candles1hBySymbol: Record<string, Candle[]> = {};
+  const candles4hBySymbol: Record<string, Candle[]> = {};
   const change24hBySymbol: Record<string, number> = {};
   const liveFundingBySymbol: Record<string, number> = {};
   const failedSymbols: string[] = [];
 
-  const fundingLimit = Math.min(200, Math.max(35, Math.ceil(bars15m / 32) + 8));
+  const fundingLimit = Math.min(
+    200,
+    Math.max(includeMacro ? 170 : 35, Math.ceil(bars15m / 32) + 8)
+  );
+  const oiHistLimit = Math.min(500, Math.max(includeMacro ? 360 : 120, Math.ceil(bars15m / 4)));
 
   // Process in small batches of 3 symbols to stay well under exchange burst limits
   const batchSize = 3;
@@ -277,11 +307,21 @@ export async function fetchBinancePerpBundle(
       batch.map(async (profile) => {
         try {
           const sym = profile.symbol;
-          const [klines, klines5m, fundingHist, oiNow, oiHist] = await Promise.all([
+          const [klines, klines5m, klines1h, klines4h, fundingHist, oiNow, oiHist] = await Promise.all([
             fetchPaginated15mKlines(sym, bars15m),
             fetchJsonWithTimeout<BinanceKlineTuple[]>(
               `${BINANCE_FAPI_BASE}/fapi/v1/klines?symbol=${sym}&interval=5m&limit=6`
             ).catch(() => [] as BinanceKlineTuple[]),
+            includeMacro
+              ? fetchJsonWithTimeout<BinanceKlineTuple[]>(
+                  `${BINANCE_FAPI_BASE}/fapi/v1/klines?symbol=${sym}&interval=1h&limit=${macroFetchLimit}`
+                ).catch(() => [] as BinanceKlineTuple[])
+              : Promise.resolve([] as BinanceKlineTuple[]),
+            includeMacro
+              ? fetchJsonWithTimeout<BinanceKlineTuple[]>(
+                  `${BINANCE_FAPI_BASE}/fapi/v1/klines?symbol=${sym}&interval=4h&limit=${macroFetchLimit}`
+                ).catch(() => [] as BinanceKlineTuple[])
+              : Promise.resolve([] as BinanceKlineTuple[]),
             fetchJsonWithTimeout<BinanceFundingHistItem[]>(
               `${BINANCE_FAPI_BASE}/fapi/v1/fundingRate?symbol=${sym}&limit=${fundingLimit}`
             ).catch(() => [] as BinanceFundingHistItem[]),
@@ -289,7 +329,7 @@ export async function fetchBinancePerpBundle(
               `${BINANCE_FAPI_BASE}/fapi/v1/openInterest?symbol=${sym}`
             ).catch(() => null),
             fetchJsonWithTimeout<BinanceOiHistItem[]>(
-              `${BINANCE_FAPI_BASE}/futures/data/openInterestHist?symbol=${sym}&period=1h&limit=${Math.min(500, Math.ceil(bars15m / 4))}`
+              `${BINANCE_FAPI_BASE}/futures/data/openInterestHist?symbol=${sym}&period=1h&limit=${oiHistLimit}`
             ).catch(() => [] as BinanceOiHistItem[]),
           ]);
 
@@ -298,6 +338,7 @@ export async function fetchBinancePerpBundle(
             return;
           }
 
+          const nowMs = Date.now();
           const prem = premiumMap.get(sym);
           const tick = tickerMap.get(sym);
           const liveFunding = prem ? parseFloat(prem.lastFundingRate) || 0 : 0;
@@ -318,6 +359,16 @@ export async function fetchBinancePerpBundle(
           if (parsed5m.length > 0) {
             candles5mBySymbol[sym] = parsed5m;
           }
+          if (includeMacro && Array.isArray(klines1h) && klines1h.length > 2) {
+            const raw1h = attachFundingAndOi(klines1h, fundingHist, liveFunding, oiHist, latestOiUsd);
+            // Drop unclosed trailing bar AND leading boundary bar before indicator computation
+            candles1hBySymbol[sym] = trimClosedExchangeCandles(raw1h, ONE_HOUR_MS, nowMs, true);
+          }
+          if (includeMacro && Array.isArray(klines4h) && klines4h.length > 2) {
+            const raw4h = attachFundingAndOi(klines4h, fundingHist, liveFunding, oiHist, latestOiUsd);
+            // Drop unclosed trailing bar AND leading boundary bar before indicator computation
+            candles4hBySymbol[sym] = trimClosedExchangeCandles(raw4h, FOUR_HOURS_MS, nowMs, true);
+          }
           change24hBySymbol[sym] = chg24h;
           liveFundingBySymbol[sym] = liveFunding;
         } catch {
@@ -330,12 +381,15 @@ export async function fetchBinancePerpBundle(
   return {
     candlesBySymbol,
     candles5mBySymbol,
+    candles1hBySymbol: includeMacro ? candles1hBySymbol : undefined,
+    candles4hBySymbol: includeMacro ? candles4hBySymbol : undefined,
     change24hBySymbol,
     liveFundingBySymbol,
     syncedCount: Object.keys(candlesBySymbol).length,
     failedSymbols,
     syncedAt: Date.now(),
     exchangeSource: 'BINANCE',
+    transport: 'DIRECT',
   };
 }
 
@@ -346,21 +400,90 @@ function toOkxSwapInstId(symbol: string): string {
   return `${base}-USDT-SWAP`;
 }
 
+async function fetchOkxPaginatedCandles(
+  instId: string,
+  bar: '15m' | '1H' | '4H',
+  targetBars: number,
+  liveFunding: number,
+  oiUsd: number,
+  closedOnlyIntervalMs?: number
+): Promise<Candle[]> {
+  const pagesNeeded = Math.max(1, Math.min(30, Math.ceil(targetBars / 100)));
+  const rawRows: string[][] = [];
+  let afterTs: string | undefined = undefined;
+  let useHistoryEndpoint = false;
+
+  for (let p = 0; p < pagesNeeded; p++) {
+    const endpoint = useHistoryEndpoint ? 'history-candles' : 'candles';
+    const url: string = afterTs
+      ? `${OKX_API_BASE}/api/v5/market/${endpoint}?instId=${instId}&bar=${bar}&limit=100&after=${afterTs}`
+      : `${OKX_API_BASE}/api/v5/market/${endpoint}?instId=${instId}&bar=${bar}&limit=100`;
+    const res = await fetchJsonWithTimeout<{ code: string; data: string[][] }>(url);
+    let page = Array.isArray(res?.data) ? res.data : [];
+    if (page.length === 0 && !useHistoryEndpoint && afterTs) {
+      useHistoryEndpoint = true;
+      const histUrl = `${OKX_API_BASE}/api/v5/market/history-candles?instId=${instId}&bar=${bar}&limit=100&after=${afterTs}`;
+      const histRes = await fetchJsonWithTimeout<{ code: string; data: string[][] }>(histUrl);
+      page = Array.isArray(histRes?.data) ? histRes.data : [];
+    }
+    if (page.length === 0) break;
+    rawRows.push(...page);
+    afterTs = page[page.length - 1][0];
+    if (page.length < 100) break;
+  }
+
+  const nowMs = Date.now();
+  const byTs = new Map<number, Candle>();
+  for (const row of rawRows) {
+    const ts = Number(row[0]);
+    const open = parseFloat(row[1]);
+    const high = parseFloat(row[2]);
+    const low = parseFloat(row[3]);
+    const close = parseFloat(row[4]);
+    const volume = parseFloat(row[5]);
+    const confirm = row[8];
+    if (!Number.isFinite(ts) || !isValidOhlc(open, high, low, close)) continue;
+    // Skip explicitly unclosed OKX macro candles when closedOnlyIntervalMs is set
+    if (closedOnlyIntervalMs !== undefined && confirm === '0') continue;
+    byTs.set(ts, {
+      timestamp: ts,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+      fundingRate: liveFunding,
+      openInterest: oiUsd,
+    });
+  }
+
+  const sorted = [...byTs.values()].sort((a, b) => a.timestamp - b.timestamp);
+  if (closedOnlyIntervalMs !== undefined) {
+    return trimClosedExchangeCandles(sorted, closedOnlyIntervalMs, nowMs, true);
+  }
+  return sorted;
+}
+
 /**
- * Fetches USDT-M perpetual swap candles + live funding rate + OI from OKX public REST API.
- * Used as an automatic failover when Binance returns HTTP 451 (e.g., on GitHub Actions US runners).
+ * Fetches USDT-M perpetual swap candles (15m + 5m + optional direct closed 1H/4H >= 300 bars) + live funding rate + OI
+ * from OKX public REST API. Used as automatic failover when Binance returns HTTP 451 / network errors.
  */
 export async function fetchOkxPerpBundle(
   profiles: SymbolProfile[],
-  bars15m = 360
+  bars15m = DEFAULT_LIVE_BARS_15M,
+  options: FetchBundleOptions = {}
 ): Promise<BinanceLiveBundle> {
+  const includeMacro = options.includeMacro !== false;
+  const targetMacroBars = Math.max(300, options.macroBars ?? DEFAULT_MACRO_CLOSED_BARS);
+  const macroFetchTarget = targetMacroBars + 2;
+
   const candlesBySymbol: Record<string, Candle[]> = {};
   const candles5mBySymbol: Record<string, Candle[]> = {};
+  const candles1hBySymbol: Record<string, Candle[]> = {};
+  const candles4hBySymbol: Record<string, Candle[]> = {};
   const change24hBySymbol: Record<string, number> = {};
   const liveFundingBySymbol: Record<string, number> = {};
   const failedSymbols: string[] = [];
-
-  const pagesNeeded = Math.max(1, Math.min(4, Math.ceil(bars15m / 100)));
 
   const batchSize = 3;
   for (let b = 0; b < profiles.length; b += batchSize) {
@@ -369,28 +492,6 @@ export async function fetchOkxPerpBundle(
       batch.map(async (profile) => {
         const instId = toOkxSwapInstId(profile.symbol);
         try {
-          // Paginate OKX 15m candles (max 100 per call, newest first)
-          const rawRows: string[][] = [];
-          let afterTs: string | undefined = undefined;
-          for (let p = 0; p < pagesNeeded; p++) {
-            const url: string = afterTs
-              ? `${OKX_API_BASE}/api/v5/market/candles?instId=${instId}&bar=15m&limit=100&after=${afterTs}`
-              : `${OKX_API_BASE}/api/v5/market/candles?instId=${instId}&bar=15m&limit=100`;
-            const res: { code: string; data: string[][] } = await fetchJsonWithTimeout<{
-              code: string;
-              data: string[][];
-            }>(url);
-            if (!res?.data || res.data.length === 0) break;
-            rawRows.push(...res.data);
-            afterTs = res.data[res.data.length - 1][0];
-            if (res.data.length < 100) break;
-          }
-
-          if (rawRows.length < 100) {
-            failedSymbols.push(profile.symbol);
-            return;
-          }
-
           const [frRes, oiRes, tickRes, klines5mRes] = await Promise.all([
             fetchJsonWithTimeout<{ code: string; data: Array<{ fundingRate: string }> }>(
               `${OKX_API_BASE}/api/v5/public/funding-rate?instId=${instId}`
@@ -407,7 +508,7 @@ export async function fetchOkxPerpBundle(
           ]);
 
           const liveFunding = parseFloat(frRes?.data?.[0]?.fundingRate ?? '0') || 0;
-          const lastPx = parseFloat(tickRes?.data?.[0]?.last ?? rawRows[0][4]) || profile.basePrice;
+          const lastPx = parseFloat(tickRes?.data?.[0]?.last ?? String(profile.basePrice)) || profile.basePrice;
           const open24h = parseFloat(tickRes?.data?.[0]?.open24h ?? String(lastPx)) || lastPx;
           const chg24h = open24h > 0 ? ((lastPx - open24h) / open24h) * 100 : 0;
           const oiUsd =
@@ -415,25 +516,32 @@ export async function fetchOkxPerpBundle(
             (parseFloat(oiRes?.data?.[0]?.oiCcy ?? '0') * lastPx) ||
             profile.baseOiUsd;
 
-          // Deduplicate and sort ascending by timestamp
-          const byTs = new Map<number, Candle>();
-          for (const row of rawRows) {
-            const ts = Number(row[0]);
-            if (!Number.isFinite(ts)) continue;
-            byTs.set(ts, {
-              timestamp: ts,
-              open: parseFloat(row[1]),
-              high: parseFloat(row[2]),
-              low: parseFloat(row[3]),
-              close: parseFloat(row[4]),
-              volume: parseFloat(row[5]),
-              fundingRate: liveFunding,
-              openInterest: oiUsd,
-            });
+          const [sorted15m, sorted1h, sorted4h] = await Promise.all([
+            fetchOkxPaginatedCandles(instId, '15m', bars15m, liveFunding, oiUsd),
+            includeMacro
+              ? fetchOkxPaginatedCandles(instId, '1H', macroFetchTarget, liveFunding, oiUsd, ONE_HOUR_MS).catch(
+                  () => [] as Candle[]
+                )
+              : Promise.resolve([] as Candle[]),
+            includeMacro
+              ? fetchOkxPaginatedCandles(instId, '4H', macroFetchTarget, liveFunding, oiUsd, FOUR_HOURS_MS).catch(
+                  () => [] as Candle[]
+                )
+              : Promise.resolve([] as Candle[]),
+          ]);
+
+          if (sorted15m.length < 100) {
+            failedSymbols.push(profile.symbol);
+            return;
           }
 
-          const sorted = [...byTs.values()].sort((a, b) => a.timestamp - b.timestamp);
-          candlesBySymbol[profile.symbol] = sorted;
+          candlesBySymbol[profile.symbol] = sorted15m;
+          if (includeMacro && sorted1h.length > 0) {
+            candles1hBySymbol[profile.symbol] = sorted1h;
+          }
+          if (includeMacro && sorted4h.length > 0) {
+            candles4hBySymbol[profile.symbol] = sorted4h;
+          }
 
           if (Array.isArray(klines5mRes?.data) && klines5mRes.data.length > 0) {
             const byTs5m = new Map<number, Candle>();
@@ -474,32 +582,84 @@ export async function fetchOkxPerpBundle(
   return {
     candlesBySymbol,
     candles5mBySymbol,
+    candles1hBySymbol: includeMacro ? candles1hBySymbol : undefined,
+    candles4hBySymbol: includeMacro ? candles4hBySymbol : undefined,
     change24hBySymbol,
     liveFundingBySymbol,
     syncedCount: Object.keys(candlesBySymbol).length,
     failedSymbols,
     syncedAt: Date.now(),
     exchangeSource: 'OKX_FALLBACK',
+    transport: 'DIRECT',
   };
 }
 
 /**
  * Fetches live perpetual futures bundle from Binance first, automatically failing over to OKX
- * when Binance blocks the runner region (e.g., HTTP 451 on GitHub Actions US runners).
+ * when Binance blocks the runner region (e.g., HTTP 451 on cloud/US IPs).
  */
 export async function fetchPerpBundleWithFailover(
   profiles: SymbolProfile[],
-  bars15m = 360
+  bars15m = DEFAULT_LIVE_BARS_15M,
+  options: FetchBundleOptions = {}
 ): Promise<BinanceLiveBundle> {
   try {
-    const binance = await fetchBinancePerpBundle(profiles, bars15m);
+    const binance = await fetchBinancePerpBundle(profiles, bars15m, options);
     if (binance.syncedCount > 0) {
       return binance;
     }
   } catch {
     // Fall through to OKX failover
   }
-  return fetchOkxPerpBundle(profiles, bars15m);
+  return fetchOkxPerpBundle(profiles, bars15m, options);
+}
+
+/**
+ * Browser-safe live market bundle loader:
+ * 1. First calls same-origin Vercel serverless proxy (`/api/market-bundle`, pinned to `hkg1`) so users whose
+ *    browser/ISP blocks `fapi.binance.com` still receive live real-time Binance/OKX data without `Failed to fetch`.
+ * 2. Transparently falls back to direct `fetchPerpBundleWithFailover` when running locally without `/api/market-bundle`.
+ */
+export async function fetchBrowserMarketBundle(
+  profiles: SymbolProfile[],
+  bars15m = DEFAULT_LIVE_BARS_15M,
+  options: FetchBundleOptions = {}
+): Promise<BinanceLiveBundle> {
+  const includeMacro = options.includeMacro !== false;
+  const macroBars = Math.max(300, options.macroBars ?? DEFAULT_MACRO_CLOSED_BARS);
+
+  if (typeof window !== 'undefined' && typeof fetch === 'function') {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 18_000);
+    try {
+      const qs = new URLSearchParams({
+        symbols: profiles.map((p) => p.symbol).join(','),
+        bars15m: String(bars15m),
+        includeMacro: includeMacro ? '1' : '0',
+        macroBars: String(macroBars),
+      });
+      const res = await fetch(`/api/market-bundle?${qs.toString()}`, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        const data = (await res.json()) as BinanceLiveBundle;
+        if (data && typeof data.syncedCount === 'number' && data.syncedCount > 0) {
+          return {
+            ...data,
+            transport: 'SERVER_PROXY',
+          };
+        }
+      }
+    } catch {
+      // Proxy unavailable (e.g., local vite dev server) -> fall back cleanly to direct failover
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return fetchPerpBundleWithFailover(profiles, bars15m, options);
 }
 
 export interface ParsedCustomDataset {

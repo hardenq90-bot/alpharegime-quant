@@ -26,6 +26,7 @@ export function evaluateBreakoutMomentumSignal(
 
   // Macro EMA20 vs EMA50 directional filter (fallback to EMA60 if ema50 missing in legacy fixtures)
   const slowEma = Number.isFinite(macro.ema50) ? (macro.ema50 as number) : macro.ema60;
+  if (!Number.isFinite(macro.ema20) || !Number.isFinite(slowEma)) return null;
   const macroEmaDir: TrendDirection =
     macro.ema20 > slowEma ? 'BULL' : macro.ema20 < slowEma ? 'BEAR' : 'NONE';
 

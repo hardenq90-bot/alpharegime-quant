@@ -291,23 +291,22 @@ export function computeMacroIndicatorsSeries(
   const rsiArr = computeWilderRSI(closes, 14);
 
   return candles.map((c, i) => {
-    const ema20 = Number.isFinite(ema20Arr[i]) ? ema20Arr[i] : c.close;
-    const ema50 = Number.isFinite(ema50Arr[i]) ? ema50Arr[i] : c.close;
-    const ema60 = Number.isFinite(ema60Arr[i]) ? ema60Arr[i] : c.close;
-    const emaSpreadPct = ema60 > 0 ? (ema20 - ema60) / ema60 : 0;
+    const ema20 = ema20Arr[i];
+    const ema50 = ema50Arr[i];
+    const ema60 = ema60Arr[i];
+    const hasEma = Number.isFinite(ema20) && Number.isFinite(ema60) && ema60 > 0;
+    const emaSpreadPct = hasEma ? (ema20 - ema60) / ema60 : NaN;
 
     let emaAlignment: TrendDirection = 'NONE';
     if (
-      Number.isFinite(ema20Arr[i]) &&
-      Number.isFinite(ema60Arr[i]) &&
+      hasEma &&
       ema20 > ema60 &&
       emaSpreadPct >= minEmaSpreadPct &&
       c.close > ema60
     ) {
       emaAlignment = 'BULL';
     } else if (
-      Number.isFinite(ema20Arr[i]) &&
-      Number.isFinite(ema60Arr[i]) &&
+      hasEma &&
       ema20 < ema60 &&
       Math.abs(emaSpreadPct) >= minEmaSpreadPct &&
       c.close < ema60
@@ -315,14 +314,16 @@ export function computeMacroIndicatorsSeries(
       emaAlignment = 'BEAR';
     }
 
-    const atr14 = Number.isFinite(atr14Arr[i])
-      ? atr14Arr[i]
-      : Math.max(c.high - c.low, c.close * 0.005);
-    const atr20 = Number.isFinite(atr20Arr[i]) ? atr20Arr[i] : atr14;
-    const atr60 = Number.isFinite(atr60Arr[i]) ? atr60Arr[i] : atr20;
-    const atrRatio = atr60 > 0 ? atr20 / atr60 : 1;
+    const atr14 = atr14Arr[i];
+    const atr20 = atr20Arr[i];
+    const atr60 = atr60Arr[i];
+    const atrRatio =
+      Number.isFinite(atr20) && Number.isFinite(atr60) && atr60 > 0
+        ? atr20 / atr60
+        : NaN;
     const barRange = c.high - c.low;
-    const barRangeAtrMult = atr14 > 0 ? barRange / atr14 : 0;
+    const barRangeAtrMult =
+      Number.isFinite(atr14) && atr14 > 0 ? barRange / atr14 : NaN;
 
     const prevOiIdx = Math.max(0, i - oiLookbackBars);
     const prevOi = candles[prevOiIdx].openInterest;
@@ -331,13 +332,21 @@ export function computeMacroIndicatorsSeries(
     const bb = Number.isFinite(bbArr[i].middle)
       ? bbArr[i]
       : {
-          upper: c.close * 1.02,
-          middle: c.close,
-          lower: c.close * 0.98,
-          stdDev: c.close * 0.01,
-          bandwidth: 0.04,
-          percentB: 0.5,
+          upper: NaN,
+          middle: NaN,
+          lower: NaN,
+          stdDev: NaN,
+          bandwidth: NaN,
+          percentB: NaN,
         };
+
+    const warmupComplete =
+      Number.isFinite(ema20) &&
+      Number.isFinite(ema60) &&
+      Number.isFinite(atr14) &&
+      Number.isFinite(atr20) &&
+      Number.isFinite(atr60) &&
+      Number.isFinite(adx[i]);
 
     return {
       timestamp: c.timestamp,
@@ -346,9 +355,9 @@ export function computeMacroIndicatorsSeries(
       low: c.low,
       close: c.close,
       volume: c.volume,
-      adx14: Number.isFinite(adx[i]) ? adx[i] : 15,
-      plusDI14: Number.isFinite(plusDI[i]) ? plusDI[i] : 15,
-      minusDI14: Number.isFinite(minusDI[i]) ? minusDI[i] : 15,
+      adx14: adx[i],
+      plusDI14: plusDI[i],
+      minusDI14: minusDI[i],
       ema20,
       ema50,
       ema60,
@@ -361,11 +370,12 @@ export function computeMacroIndicatorsSeries(
       barRange,
       barRangeAtrMult,
       bollinger: bb,
-      rsi14: Number.isFinite(rsiArr[i]) ? rsiArr[i] : 50,
+      rsi14: Number.isFinite(rsiArr[i]) ? rsiArr[i] : NaN,
       rsiDivergence: detectRsiDivergenceAt(candles, rsiArr, i),
       fundingRate: c.fundingRate,
       openInterest: c.openInterest,
       oiChangeRate,
+      warmupComplete,
     };
   });
 }
@@ -447,13 +457,63 @@ export function getSignalBarDurationMs(tf: SignalTimeframe = '15m'): number {
   return getSignalGroupSize(tf) * 15 * 60 * 1000;
 }
 
+export interface AggregateCandlesOptions {
+  /** Drop incomplete leading bucket (< groupSize bars) and unclosed trailing bucket (< groupSize bars or bucketEnd > nowMs) */
+  dropIncomplete?: boolean;
+  /** Reference wall-clock timestamp (Unix ms) to identify an unclosed forming last candle */
+  nowMs?: number;
+}
+
+/**
+ * Strips unclosed trailing candle(s) (`openTime + intervalMs > nowMs`) and any incomplete/unaligned
+ * leading candle from exchange-fetched klines before computing indicators.
+ */
+export function trimClosedExchangeCandles(
+  candles: Candle[],
+  intervalMs: number,
+  nowMs: number = Date.now(),
+  dropLeadingBar = false
+): Candle[] {
+  if (candles.length === 0) return [];
+  let start = 0;
+  let end = candles.length;
+
+  // Drop trailing unclosed forming candle(s) whose close boundary is still in the future
+  while (end > start && candles[end - 1].timestamp + intervalMs > nowMs) {
+    end--;
+  }
+
+  // Drop leading candle if misaligned with interval boundary or explicitly requested
+  if (end - start > 1) {
+    const first = candles[start];
+    if (dropLeadingBar || first.timestamp % intervalMs !== 0) {
+      start++;
+    }
+  }
+
+  return candles.slice(start, end);
+}
+
 /**
  * Aggregate 15m candles into 15m (1 bar), 30m (2 bars), 1H (4 bars), or 4H (16 bars) aligned buckets.
+ * When `options.dropIncomplete` is true, drops an incomplete first bucket (< groupSize constituent bars)
+ * and an unclosed last bucket (< groupSize bars or bucketEnd > nowMs) before indicator calculation.
  */
-export function aggregateCandles(candles15m: Candle[], groupSize: 1 | 2 | 4 | 16): Candle[] {
-  if (groupSize === 1) return candles15m;
+export function aggregateCandles(
+  candles15m: Candle[],
+  groupSize: 1 | 2 | 4 | 16,
+  options?: AggregateCandlesOptions
+): Candle[] {
   const bucketMs = groupSize * 15 * 60 * 1000;
+  if (groupSize === 1) {
+    if (options?.dropIncomplete && options.nowMs !== undefined) {
+      return trimClosedExchangeCandles(candles15m, bucketMs, options.nowMs, false);
+    }
+    return candles15m;
+  }
+
   const result: Candle[] = [];
+  const counts: number[] = [];
   let currentBucketKey = -1;
 
   for (const c of candles15m) {
@@ -470,6 +530,7 @@ export function aggregateCandles(candles15m: Candle[], groupSize: 1 | 2 | 4 | 16
         fundingRate: c.fundingRate,
         openInterest: c.openInterest,
       });
+      counts.push(1);
     } else {
       const last = result[result.length - 1];
       if (c.high > last.high) last.high = c.high;
@@ -478,7 +539,25 @@ export function aggregateCandles(candles15m: Candle[], groupSize: 1 | 2 | 4 | 16
       last.volume += c.volume;
       last.fundingRate = c.fundingRate;
       last.openInterest = c.openInterest;
+      counts[counts.length - 1] += 1;
     }
   }
+
+  if (options?.dropIncomplete && result.length > 0) {
+    let start = 0;
+    let end = result.length;
+    if (counts[start] < groupSize) {
+      start++;
+    }
+    while (
+      end > start &&
+      (counts[end - 1] < groupSize ||
+        (options.nowMs !== undefined && result[end - 1].timestamp + bucketMs > options.nowMs))
+    ) {
+      end--;
+    }
+    return result.slice(start, end);
+  }
+
   return result;
 }

@@ -4,7 +4,7 @@ import {
   getSignalBarDurationMs,
   getSignalGroupSize,
 } from './indicators.ts';
-import { evaluateRegimeSeries } from './regimeDetector.ts';
+import { createInsufficientDataSnapshot, evaluateRegimeSeries } from './regimeDetector.ts';
 import { evaluateBreakoutMomentumSignal } from './strategies.ts';
 import { toBeijingDateKey } from './dailyPnl.ts';
 import {
@@ -934,6 +934,10 @@ export interface MarketFeedInput {
   candles15m: Candle[];
   /** Latest 5-minute K-lines (ascending by timestamp) for intra-scan wick TP/SL matching */
   candles5m?: Candle[];
+  /** Direct closed 1H exchange K-lines (>= 300 bars) for macro regime & EMA20/50 evaluation */
+  candles1h?: Candle[];
+  /** Direct closed 4H exchange K-lines (>= 300 bars) for macro regime & EMA20/50 evaluation */
+  candles4h?: Candle[];
   activeRegime?: RegimeSnapshot;
 }
 
@@ -1120,10 +1124,16 @@ export function runLocalPaperScanCycle(
     if (f.activeRegime) {
       regimeMap.set(f.symbol, f.activeRegime);
     } else {
-      const macro = aggregateCandles(f.candles15m, groupSize);
+      const directMacro = cfg.macroTimeframe === '4H' ? f.candles4h : f.candles1h;
+      const macro =
+        directMacro && directMacro.length > 0
+          ? directMacro
+          : aggregateCandles(f.candles15m, groupSize, { dropIncomplete: true, nowMs: ts });
       const { snapshots } = evaluateRegimeSeries(f.symbol, cfg.macroTimeframe, macro, cfg);
-      const lastSnap = snapshots[snapshots.length - 1];
-      if (lastSnap) regimeMap.set(f.symbol, lastSnap);
+      const lastSnap =
+        snapshots[snapshots.length - 1] ??
+        createInsufficientDataSnapshot(f.symbol, cfg.macroTimeframe, ts, cfg, undefined, macro.length);
+      regimeMap.set(f.symbol, lastSnap);
     }
 
     const tail15m = f.candles15m.slice(-Math.max(90, 90 * sigGroupSize));
@@ -1748,10 +1758,13 @@ export function replayRecentLocalPaperWindow(
   for (let i = startIdx; i < minLen; i++) {
     const stepFeeds: MarketFeedInput[] = valid.map((f) => {
       const sliced = f.candles15m.slice(0, i + 1);
+      const cutoffTs = sliced[sliced.length - 1].timestamp;
       return {
         symbol: f.symbol,
         markPrice: sliced[sliced.length - 1].close,
         candles15m: sliced,
+        candles1h: f.candles1h?.filter((c) => c.timestamp + 60 * 60 * 1000 <= cutoffTs),
+        candles4h: f.candles4h?.filter((c) => c.timestamp + 4 * 60 * 60 * 1000 <= cutoffTs),
       };
     });
     const stepTs = Math.max(...stepFeeds.map((sf) => sf.candles15m[sf.candles15m.length - 1].timestamp));

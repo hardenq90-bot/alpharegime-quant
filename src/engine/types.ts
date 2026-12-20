@@ -2,7 +2,8 @@ export type MarketRegime =
   | 'HIGH_VOLATILITY'
   | 'EXTREME_SENTIMENT'
   | 'TRENDING'
-  | 'RANGING';
+  | 'RANGING'
+  | 'INSUFFICIENT_DATA';
 
 export type StrategyId =
   | 'RISK_LOCKDOWN'
@@ -66,6 +67,8 @@ export interface MacroIndicators {
   fundingRate: number;
   openInterest: number;
   oiChangeRate: number; // % change vs lookback window
+  /** False when EMA60 / ATR60 / ADX14 warmup is incomplete (must report INSUFFICIENT_DATA, never substitute close price) */
+  warmupComplete?: boolean;
 }
 
 export interface MicroIndicators {

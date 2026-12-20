@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Activity,
   Flame,
+  HelpCircle,
   ShieldAlert,
   TrendingDown,
   TrendingUp,
@@ -42,6 +43,11 @@ export const REGIME_COLORS: Record<
     ribbon: 'rgba(234, 179, 8, 0.12)',
     label: '宽幅震荡',
   },
+  INSUFFICIENT_DATA: {
+    hex: '#64748b',
+    ribbon: 'rgba(100, 116, 139, 0.12)',
+    label: '数据不足',
+  },
 };
 
 export const RegimeBadge: React.FC<RegimeBadgeProps> = ({
@@ -53,6 +59,18 @@ export const RegimeBadge: React.FC<RegimeBadgeProps> = ({
   debounceRequired = 2,
   compact = false,
 }) => {
+  if (regime === 'INSUFFICIENT_DATA') {
+    return (
+      <span
+        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-slate-800/80 text-slate-300 border border-slate-600/60 whitespace-nowrap"
+        title="该周期已收盘 K 线不足 60 根，EMA60 / ATR60 预热未完成，暂不归类为震荡"
+      >
+        <HelpCircle className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+        <span>数据不足</span>
+      </span>
+    );
+  }
+
   if (regime === 'HIGH_VOLATILITY') {
     return (
       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold bg-rose-500/15 text-rose-400 border border-rose-500/40 whitespace-nowrap">
@@ -130,20 +148,119 @@ export const RegimeBadge: React.FC<RegimeBadgeProps> = ({
 
 interface StrategyPillProps {
   strategy: StrategyId;
+  regime?: MarketRegime;
+  enableExtremeReversal?: boolean;
+  signalTimeframe?: string;
   compact?: boolean;
 }
 
-export const StrategyPill: React.FC<StrategyPillProps> = ({ strategy, compact = false }) => {
+export const StrategyPill: React.FC<StrategyPillProps> = ({
+  strategy,
+  regime,
+  enableExtremeReversal = false,
+  signalTimeframe = '15m',
+  compact = false,
+}) => {
+  // Regime-aware copy strictly aligned with the actual live primary engine (Pure Volume Breakout Momentum)
+  if (regime === 'INSUFFICIENT_DATA') {
+    return (
+      <div className="inline-flex flex-col gap-0.5">
+        <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-300">
+          <span>数据不足 · 暂不判定</span>
+        </span>
+        {!compact && (
+          <span className="text-[11px] text-slate-500">
+            大周期已收盘 K 线不足 60 根，EMA60 / ATR60 预热未完成
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  if (regime === 'HIGH_VOLATILITY') {
+    return (
+      <div className="inline-flex flex-col gap-0.5">
+        <span className="inline-flex items-center gap-1 text-xs font-semibold text-rose-300">
+          <span>高危波动预警 · 放量突破照常监听</span>
+        </span>
+        {!compact && (
+          <span className="text-[11px] text-slate-400">
+            高危锁仓与 1.0×ATR 收紧已关闭 · 顺大周期 EMA20/50 放量突破执行
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  if (regime === 'EXTREME_SENTIMENT') {
+    if (enableExtremeReversal) {
+      return (
+        <div className="inline-flex flex-col gap-0.5">
+          <span className="inline-flex items-center gap-1 text-xs font-semibold text-purple-300">
+            <span>极端费率背离反转 (可选已开)</span>
+          </span>
+          {!compact && (
+            <span className="text-[11px] text-slate-400">
+              仓位上限 50% · 紧止损 · 均线回归
+            </span>
+          )}
+        </div>
+      );
+    }
+    return (
+      <div className="inline-flex flex-col gap-0.5">
+        <span className="inline-flex items-center gap-1 text-xs font-semibold text-purple-300">
+          <span>极端情绪预警 · 反转模块已关闭</span>
+        </span>
+        {!compact && (
+          <span className="text-[11px] text-slate-400">
+            不逆势开反转单 · 主引擎仅顺大周期 EMA20/50 放量突破 ({signalTimeframe}) 执行
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  if (regime === 'TRENDING') {
+    return (
+      <div className="inline-flex flex-col gap-0.5">
+        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-300">
+          <span>放量突破动量策略 (主引擎)</span>
+        </span>
+        {!compact && (
+          <span className="text-[11px] text-slate-400">
+            顺大周期 EMA20/50 过滤 ({signalTimeframe}) · 阶梯锁利管理
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  if (regime === 'RANGING') {
+    return (
+      <div className="inline-flex flex-col gap-0.5">
+        <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-200/90">
+          <span>震荡观望 · 仅顺势突破触发</span>
+        </span>
+        {!compact && (
+          <span className="text-[11px] text-slate-400">
+            不做均值回归 · 仅强放量且顺大周期 EMA20/50 突破 ({signalTimeframe}) 直通
+          </span>
+        )}
+      </div>
+    );
+  }
+
   switch (strategy) {
     case 'RISK_LOCKDOWN':
       return (
         <div className="inline-flex flex-col gap-0.5">
-          <span className="inline-flex items-center gap-1 text-xs font-semibold text-rose-400">
-            <span>全局锁仓 · 禁止开新单</span>
+          <span className="inline-flex items-center gap-1 text-xs font-semibold text-rose-300">
+            <span>高危波动预警 · 放量突破照常监听</span>
           </span>
           {!compact && (
             <span className="text-[11px] text-slate-400">
-              旧仓移动止损收紧至 1.0×ATR
+              高危锁仓与 1.0×ATR 收紧已关闭 · 顺大周期 EMA20/50 执行
             </span>
           )}
         </div>
@@ -169,7 +286,7 @@ export const StrategyPill: React.FC<StrategyPillProps> = ({ strategy, compact = 
           </span>
           {!compact && (
             <span className="text-[11px] text-slate-400">
-              EMA20/50 顺势直通 · 1.5R平40%保本 + 2.0×ATR追踪
+              顺大周期 EMA20/50 过滤 ({signalTimeframe}) · 阶梯锁利管理
             </span>
           )}
         </div>
@@ -178,11 +295,11 @@ export const StrategyPill: React.FC<StrategyPillProps> = ({ strategy, compact = 
       return (
         <div className="inline-flex flex-col gap-0.5">
           <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-300">
-            <span>空仓观望 (CASH / FLAT)</span>
+            <span>空仓观望 · 仅顺势突破触发</span>
           </span>
           {!compact && (
             <span className="text-[11px] text-slate-400">
-              震荡期不逆势开单 · 强放量顺均线突破零滞后直通
+              不逆势开单 · 仅强放量且顺大周期 EMA20/50 突破直通
             </span>
           )}
         </div>
@@ -203,12 +320,41 @@ export const StrategyPill: React.FC<StrategyPillProps> = ({ strategy, compact = 
   }
 };
 
-export function formatPrice(price: number): string {
+const SYMBOL_PRICE_DECIMALS: Record<string, number> = {
+  BTCUSDT: 1,
+  ETHUSDT: 2,
+  BNBUSDT: 2,
+  SOLUSDT: 2,
+  AVAXUSDT: 3,
+  LINKUSDT: 3,
+  XRPUSDT: 4,
+  SUIUSDT: 4,
+  ARBUSDT: 4,
+  DOGEUSDT: 5,
+};
+
+export function getPriceDecimals(price: number, symbol?: string): number {
+  if (symbol) {
+    const key = symbol.toUpperCase();
+    if (key in SYMBOL_PRICE_DECIMALS) {
+      return SYMBOL_PRICE_DECIMALS[key];
+    }
+  }
+  const abs = Math.abs(price);
+  if (abs >= 10000) return 1;
+  if (abs >= 10) return 2;
+  if (abs >= 1) return 3;
+  if (abs >= 0.1) return 4;
+  return 5;
+}
+
+export function formatPrice(price: number, symbol?: string): string {
   if (!Number.isFinite(price)) return '-';
-  if (price >= 10000) return price.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-  if (price >= 100) return price.toFixed(2);
-  if (price >= 1) return price.toFixed(3);
-  return price.toFixed(4);
+  const decimals = getPriceDecimals(price, symbol);
+  return price.toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
 }
 
 export function formatUsd(val: number, showSign = false): string {

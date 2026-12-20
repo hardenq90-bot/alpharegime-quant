@@ -21,6 +21,7 @@ interface SliderFieldProps {
   max: number;
   step: number;
   display: string;
+  disabled?: boolean;
   onChange: (val: number) => void;
 }
 
@@ -32,15 +33,24 @@ const SliderField: React.FC<SliderFieldProps> = ({
   max,
   step,
   display,
+  disabled = false,
   onChange,
 }) => (
-  <div className="space-y-1.5">
+  <div className={`space-y-1.5 ${disabled ? 'opacity-50' : ''}`}>
     <div className="flex items-center justify-between gap-2">
       <div className="min-w-0">
-        <div className="text-xs font-medium text-slate-200">{label}</div>
+        <div className={`text-xs font-medium ${disabled ? 'text-slate-400' : 'text-slate-200'}`}>
+          {label}
+        </div>
         {hint && <div className="text-[10px] text-slate-500 leading-tight">{hint}</div>}
       </div>
-      <span className="text-xs font-mono-num font-semibold text-cyan-300 bg-cyan-500/10 border border-cyan-500/25 px-2 py-0.5 rounded shrink-0">
+      <span
+        className={`text-xs font-mono-num font-semibold px-2 py-0.5 rounded shrink-0 border ${
+          disabled
+            ? 'text-slate-400 bg-slate-900 border-slate-700'
+            : 'text-cyan-300 bg-cyan-500/10 border-cyan-500/25'
+        }`}
+      >
         {display}
       </span>
     </div>
@@ -50,8 +60,13 @@ const SliderField: React.FC<SliderFieldProps> = ({
       max={max}
       step={step}
       value={value}
-      onChange={(e) => onChange(parseFloat(e.target.value))}
-      className="w-full h-1.5 bg-slate-800 rounded-lg cursor-pointer"
+      disabled={disabled}
+      onChange={(e) => {
+        if (!disabled) onChange(parseFloat(e.target.value));
+      }}
+      className={`w-full h-1.5 bg-slate-800 rounded-lg ${
+        disabled ? 'cursor-not-allowed' : 'cursor-pointer'
+      }`}
     />
   </div>
 );
@@ -143,7 +158,7 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
             主引擎：纯放量突破动量（{config.signalTimeframe || '15m'}）
           </div>
           <p className="text-[11px] text-slate-300 leading-relaxed">
-            全天候执行 {config.signalTimeframe || '15m'} 放量突破（1.5R平40% + 移损保本 + {config.breakoutTrailingAtr.toFixed(1)}×ATR追踪，大周期 EMA20/50 顺势过滤）。已彻底关闭高危1.0×ATR收紧、高危锁仓拦截、布林带回归与极端费率反转。
+            全天候执行 {config.signalTimeframe || '15m'} 放量突破（模拟盘采用阶梯锁利：0.6R保本 / 1.0R平半+0.3R / 1.2R&amp;2.0R追踪 / 6h正盈·12h超时；回测页基准采用 1.5R平40% + {config.breakoutTrailingAtr.toFixed(1)}×ATR追踪）。均线分工：大周期状态判定用 EMA20/60，突破开仓方向过滤用 EMA20/50。已彻底关闭高危 1.0×ATR 收紧、高危锁仓拦截、布林带回归与极端费率反转。
           </p>
         </div>
 
@@ -200,8 +215,8 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
           </div>
 
           <SliderField
-            label="单根 K 线振幅熔断倍数"
-            hint="P1 高危波动零延迟触发: Range > N × ATR(14)"
+            label="单根 K 线振幅预警倍数"
+            hint="P1 高危波动观测阈值: Range > N × ATR(14)（主引擎仅预警不锁仓）"
             value={config.highVolBarAtrMult}
             min={1.8}
             max={5.0}
@@ -211,8 +226,8 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
           />
 
           <SliderField
-            label="ATR(20) / ATR(60) 波动扩张熔断"
-            hint="P1 高危波动零延迟触发: 短长波动率比值"
+            label="ATR(20) / ATR(60) 波动扩张预警"
+            hint="P1 高危波动观测阈值: 短长波动率比值（主引擎仅预警不锁仓）"
             value={config.highVolAtrRatio}
             min={1.15}
             max={2.4}
@@ -259,7 +274,7 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
 
           <SliderField
             label="ADX(14) 单边趋势切入阈值"
-            hint="P3 趋势入场门槛 (需配合 EMA20/60 排列)"
+            hint="P3 状态判定门槛 (需配合大周期 EMA20/60 多空排列)"
             value={config.adxTrendThreshold}
             min={18}
             max={40}
@@ -300,13 +315,14 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
           </div>
 
           <SliderField
-            label="高危波动旧仓止损收紧"
-            hint="锁仓禁开新单，旧持仓移动止损收紧"
+            label="高危波动旧仓止损收紧 (主引擎已关闭)"
+            hint="主引擎已关闭高危锁仓与 1.0×ATR 收紧，滑块已置灰（仅回测「高危风控对照」组生效）"
             value={config.highVolTightenAtr}
             min={0.5}
             max={2.0}
             step={0.1}
-            display={`${config.highVolTightenAtr.toFixed(1)}× ATR`}
+            display={`已关闭 (${config.highVolTightenAtr.toFixed(1)}×)`}
+            disabled={true}
             onChange={(v) => update('highVolTightenAtr', v)}
           />
 
@@ -323,7 +339,7 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
 
           <SliderField
             label="趋势突破放量倍数"
-            hint={`${config.signalTimeframe || '15m'} 突破 K 线成交量 ≥ N 倍 20 均量（大周期 EMA20/50 零滞后直通）`}
+            hint={`${config.signalTimeframe || '15m'} 突破 K 线成交量 ≥ N 倍 20 均量（大周期 EMA20/50 方向过滤）`}
             value={config.breakoutVolumeMult}
             min={1.2}
             max={3.0}
@@ -333,8 +349,8 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
           />
 
           <SliderField
-            label="趋势动态移动止盈倍数 (剩余60%)"
-            hint="1.5R 自动平 40% + 保本后开启 ATR 追踪"
+            label="回测移动止盈倍数 (回测页剩余60%)"
+            hint="用于回测页 1.5R 平 40% 后追踪（实盘模拟盘采用 1.2R/2.0R 阶梯追踪）"
             value={config.breakoutTrailingAtr}
             min={1.2}
             max={3.5}
@@ -387,7 +403,7 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
                 }
                 className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono-num text-slate-100"
               />
-              <div className="text-[9.5px] text-slate-500 mt-1">1.5R 限价止盈 · 滑点 0%</div>
+              <div className="text-[9.5px] text-slate-500 mt-1">1.0R(模拟)/1.5R(回测)限价止盈 · 滑点 0%</div>
             </div>
             <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
               <div className="text-[10px] text-amber-300 font-medium mb-1">Taker 吃单费率 (%)</div>
@@ -409,7 +425,7 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
           <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-2.5 flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-[11px] font-medium text-slate-200">市价单滑点 (Taker Slippage %)</div>
-              <div className="text-[10px] text-slate-500">仅市价单扣滑点，1.5R Maker 限价单滑点恒为 0%</div>
+              <div className="text-[10px] text-slate-500">仅市价单扣滑点，限价止盈 Maker 挂单滑点恒为 0%</div>
             </div>
             <input
               type="number"
@@ -445,8 +461,7 @@ export const ParameterPanel: React.FC<ParameterPanelProps> = ({
             <Shield className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             <p className="text-[11px] text-slate-300 leading-relaxed">
               <strong className="text-emerald-300">旧仓位保护已硬编码锁定：</strong>
-              行情状态切换仅路由新开仓信号，永不市价强平存量持仓（仅高危波动收紧止损至{' '}
-              {config.highVolTightenAtr.toFixed(1)}×ATR）。
+              行情状态切换永不市价强平存量持仓；主引擎已关闭高危波动锁仓与 1.0×ATR 收紧，存量模拟盘持仓统一交由阶梯锁利与止损规则管理。
             </p>
           </div>
         </section>
